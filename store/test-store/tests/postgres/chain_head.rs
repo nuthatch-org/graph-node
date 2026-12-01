@@ -933,6 +933,7 @@ fn receipts_of_compressed_block() {
                 "blockHash": format!("0x{}", block.hash),
                 "blockNumber": "0x3",
                 "gasUsed": "0x5208",
+                "logs": [{ "data": "0x01", "logIndex": "0x0" }],
                 "status": status,
             })
         };
@@ -941,6 +942,10 @@ fn receipts_of_compressed_block() {
             receipt("1", serde_json::json!("0x1")),
             receipt("2", serde_json::json!("0x0")),
             receipt("3", serde_json::Value::Null),
+            serde_json::json!({
+                "transactionHash": format!("0x{}", "Ab".repeat(32)),
+                "transactionIndex": "0x10",
+            }),
         ]);
         let read_receipts = async || {
             store
@@ -958,20 +963,25 @@ fn receipts_of_compressed_block() {
         .await;
         let uncompressed = read_receipts().await;
         let status: Vec<_> = uncompressed.iter().map(|receipt| receipt.status).collect();
-        assert_eq!(vec![true, false, true], status);
+        assert_eq!(vec![true, false, true, true], status);
 
         execute(&store, format!("delete from {nsp}.blocks where number = 3")).await;
         let zstd = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
         insert_compressed_block(&store, &nsp, block, zstd).await;
         assert_eq!(uncompressed, read_receipts().await);
 
-        // Nobody can read the receipts of a damaged block
-        execute(
-            &store,
-            format!("update {nsp}.blocks set data_zstd = '\\x00' where number = 3"),
-        )
-        .await;
-        assert!(read_receipts().await.is_empty());
+        // Receipts that can't be read are the same as no receipts
+        data["transaction_receipts"] = serde_json::json!([{ "transactionIndex": "0x1" }]);
+        let without_hash = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        for bytes in [without_hash, b"damaged".to_vec()] {
+            let hex = graph::prelude::hex::encode(bytes);
+            execute(
+                &store,
+                format!("update {nsp}.blocks set data_zstd = '\\x{hex}' where number = 3"),
+            )
+            .await;
+            assert!(read_receipts().await.is_empty());
+        }
     })
 }
 

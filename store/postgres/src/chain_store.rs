@@ -156,6 +156,7 @@ mod data {
         BlockNumber, BlockPtr, CachedEthereumCall, Error, Logger, StoreError, error, info,
         serde_json as json,
     };
+    use serde::de::DeserializeOwned;
 
     use std::collections::{HashMap, HashSet};
     use std::convert::TryFrom;
@@ -166,7 +167,7 @@ mod data {
 
     use std::time::Instant;
 
-    use crate::transaction_receipt::RawTransactionReceipt;
+    use crate::transaction_receipt::{BlockReceipts, RawTransactionReceipt};
 
     use super::JsonBlock;
 
@@ -393,12 +394,12 @@ mod data {
         uncompress(logger, number, hash, data_zstd)
     }
 
-    fn uncompress(
+    fn uncompress<T: DeserializeOwned>(
         logger: &Logger,
         number: i64,
         hash: &[u8],
         data_zstd: Option<Vec<u8>>,
-    ) -> Option<json::Value> {
+    ) -> Option<T> {
         let data = match data_zstd {
             Some(bytes) => zstd::decompress(&bytes),
             None => Err(Error::msg("there is no compressed data")),
@@ -2221,10 +2222,13 @@ mod data {
             block_hash: B256,
         ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
             if let Storage::Private(Schema { blocks, .. }) = self
-                && let Some((number, data)) = blocks.compressed_block(conn, &block_hash).await?
-                && let Some(data) = block_data(logger, number, block_hash.as_slice(), data)
+                && let Some((number, (_, data_zstd))) =
+                    blocks.compressed_block(conn, &block_hash).await?
+                && let Some(BlockReceipts {
+                    transaction_receipts,
+                }) = uncompress(logger, number, block_hash.as_slice(), data_zstd)
             {
-                return RawTransactionReceipt::from_block(&data)?
+                return transaction_receipts
                     .into_iter()
                     .map(LightTransactionReceipt::try_from)
                     .collect();
