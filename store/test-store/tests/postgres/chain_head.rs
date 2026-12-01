@@ -649,6 +649,44 @@ fn test_clear_stale_call_cache() {
     });
 }
 
+/// Drop the column for compressed blocks and return a chain store that does
+/// not know whether that column exists
+async fn store_without_column(
+    store: &DieselChainStore,
+    diesel_store: &DieselStore,
+    namespace: &str,
+) -> Arc<DieselChainStore> {
+    execute(
+        store,
+        format!("alter table {namespace}.blocks drop column data_zstd"),
+    )
+    .await;
+    let mut conn = PRIMARY_POOL.get().await.unwrap();
+    let chain = graph_store_postgres::find_chain(&mut conn, &store.chain)
+        .await
+        .unwrap()
+        .expect("the chain exists");
+    diesel_store
+        .block_store()
+        .add_chain_store(&chain, false)
+        .await
+        .unwrap()
+}
+
+/// Make sure that the column for compressed blocks exists so that a test which
+/// removes it does not make other tests fail
+async fn restore_column(store: &DieselChainStore, namespace: &str) {
+    execute(
+        store,
+        format!(
+            "alter table {namespace}.blocks
+               add column if not exists data_zstd bytea,
+               alter column data_zstd set storage external"
+        ),
+    )
+    .await;
+}
+
 /// Return the namespace with the tables for the chain. Returns `None` if the
 /// chain uses the tables that are shared between chains
 async fn private_namespace(store: &DieselChainStore) -> Option<String> {
@@ -871,26 +909,7 @@ fn read_compressed_block_from_new_column() {
         let Some(nsp) = private_namespace(&store).await else {
             return;
         };
-        execute(
-            &store,
-            format!("alter table {nsp}.blocks drop column data_zstd"),
-        )
-        .await;
-
-        // Make a new chain store since the existing one might already have
-        // noticed that the column exists
-        let store = {
-            let mut conn = PRIMARY_POOL.get().await.unwrap();
-            let chain = graph_store_postgres::find_chain(&mut conn, &store.chain)
-                .await
-                .unwrap()
-                .expect("the chain exists");
-            diesel_store
-                .block_store()
-                .add_chain_store(&chain, false)
-                .await
-                .unwrap()
-        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
         let blocks = store
             .cheap_clone()
             .blocks(vec![BLOCK_TWO.block_hash()])
@@ -898,17 +917,7 @@ fn read_compressed_block_from_new_column() {
         let receipts = store
             .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
             .await;
-
-        // Restore the table before checking anything so that a failure here
-        // does not make other tests fail
-        execute(
-            &store,
-            format!(
-                "alter table {nsp}.blocks add column data_zstd bytea, \
-                   alter column data_zstd set storage external"
-            ),
-        )
-        .await;
+        restore_column(&store, &nsp).await;
         assert_eq!(1, blocks.unwrap().len());
         assert!(receipts.unwrap().is_empty());
 
@@ -982,6 +991,37 @@ fn receipts_of_compressed_block() {
             .await;
             assert!(read_receipts().await.is_empty());
         }
+    })
+}
+
+#[test]
+fn receipts_of_compressed_block_from_new_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+        // This makes the chain store remember that there is no such column
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
+        restore_column(&store, &nsp).await;
+        assert!(receipts.unwrap().is_empty());
+
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let mut data = block.data().unwrap();
+        data["transaction_receipts"] = serde_json::json!([{
+            "transactionHash": format!("0x{}", "1".repeat(64)),
+            "transactionIndex": "0x1",
+        }]);
+        let zstd = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        insert_compressed_block(&store, &nsp, block, zstd).await;
+        let receipts = store
+            .transaction_receipts_in_block(&block.block_hash().as_b256())
+            .await
+            .unwrap();
+        assert_eq!(1, receipts.len());
     })
 }
 
