@@ -10,10 +10,10 @@ use graph::{
     util::security::SafeDisplay,
 };
 use graph_store_postgres::{
-    BlockStore as DieselBlockStore, ChainHeadUpdateListener as PostgresChainHeadUpdateListener,
-    ChainStoreMetrics, ConnectionPool, ForeignServer, NotificationSender, PRIMARY_SHARD,
-    PoolCoordinator, PoolRole, Shard as ShardName, Store as DieselStore, SubgraphStore,
-    SubscriptionManager,
+    BlockCompression, BlockStore as DieselBlockStore,
+    ChainHeadUpdateListener as PostgresChainHeadUpdateListener, ChainStoreMetrics, ConnectionPool,
+    ForeignServer, NotificationSender, PRIMARY_SHARD, PoolCoordinator, PoolRole,
+    Shard as ShardName, Store as DieselStore, SubgraphStore, SubscriptionManager,
 };
 
 use crate::config::{Config, Shard};
@@ -25,8 +25,8 @@ pub struct StoreBuilder {
     subscription_manager: Arc<SubscriptionManager>,
     chain_head_update_listener: Arc<PostgresChainHeadUpdateListener>,
     /// Map network names to the shards where they are/should be stored
-    /// and their cache_size setting
-    chains: HashMap<String, (ShardName, i32)>,
+    /// and their cache_size and block_compression settings
+    chains: HashMap<String, (ShardName, i32, BlockCompression)>,
     pub coord: Arc<PoolCoordinator>,
     registry: Arc<MetricsRegistry>,
 }
@@ -67,7 +67,11 @@ impl StoreBuilder {
         let chains = HashMap::from_iter(config.chains.chains.iter().map(|(name, chain)| {
             let shard = ShardName::new(chain.shard.to_string())
                 .expect("config validation catches invalid names");
-            (name.to_string(), (shard, chain.cache_size))
+            let block_compression = chain.block_compression.unwrap_or_default();
+            (
+                name.to_string(),
+                (shard, chain.cache_size, block_compression),
+            )
         }));
 
         let chain_head_update_listener = Arc::new(PostgresChainHeadUpdateListener::new(
@@ -179,18 +183,22 @@ impl StoreBuilder {
         logger: &Logger,
         pools: HashMap<ShardName, ConnectionPool>,
         subgraph_store: Arc<SubgraphStore>,
-        chains: HashMap<String, (ShardName, i32)>,
+        chains: HashMap<String, (ShardName, i32, BlockCompression)>,
         networks: Vec<String>,
         registry: Arc<MetricsRegistry>,
     ) -> Arc<DieselStore> {
         let networks = networks
             .into_iter()
             .map(|name| {
-                let (shard, cache_size) = chains
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(|| (PRIMARY_SHARD.clone(), BLOCK_CACHE_SIZE));
-                (name, shard, cache_size)
+                let (shard, cache_size, block_compression) =
+                    chains.get(&name).cloned().unwrap_or_else(|| {
+                        (
+                            PRIMARY_SHARD.clone(),
+                            BLOCK_CACHE_SIZE,
+                            BlockCompression::None,
+                        )
+                    });
+                (name, shard, cache_size, block_compression)
             })
             .collect();
 
