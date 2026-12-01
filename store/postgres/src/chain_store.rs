@@ -359,20 +359,23 @@ mod data {
             conn: &mut AsyncPgConnection,
             hash: &B256,
         ) -> Result<Option<(i64, BlockData)>, StoreError> {
-            if !self.has_zstd(conn).await? {
-                return Ok(None);
+            loop {
+                let has_zstd = self.has_zstd(conn).await?;
+                // Avoid reading the potentially large `data` of uncompressed
+                // blocks; placeholders are small
+                let row = self
+                    .table()
+                    .select((self.number(), (self.data(), self.data_zstd(has_zstd))))
+                    .filter(self.hash().eq(hash.as_slice()))
+                    .filter(sql::<Bool>("pg_column_size(data) < 1024"))
+                    .first::<(i64, BlockData)>(conn)
+                    .await
+                    .optional()?;
+                let data = row.iter().map(|(_, (data, _))| data);
+                if !self.missed_zstd(conn, has_zstd, data).await? {
+                    return Ok(row.filter(|(_, (data, _))| zstd::is_placeholder(data)));
+                }
             }
-            // Avoid reading the potentially large `data` of uncompressed blocks;
-            // placeholders are small
-            let row = self
-                .table()
-                .select((self.number(), (self.data(), self.data_zstd(true))))
-                .filter(self.hash().eq(hash.as_slice()))
-                .filter(sql::<Bool>("pg_column_size(data) < 1024"))
-                .first::<(i64, BlockData)>(conn)
-                .await
-                .optional()?;
-            Ok(row.filter(|(_, (data, _))| zstd::is_placeholder(data)))
         }
     }
 
