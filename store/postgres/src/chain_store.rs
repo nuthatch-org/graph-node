@@ -365,6 +365,15 @@ mod data {
         if !zstd::is_placeholder(&data) {
             return Some(data);
         }
+        uncompress(logger, number, hash, data_zstd)
+    }
+
+    fn uncompress(
+        logger: &Logger,
+        number: i64,
+        hash: &[u8],
+        data_zstd: Option<Vec<u8>>,
+    ) -> Option<json::Value> {
         let data = match data_zstd {
             Some(bytes) => zstd::decompress(&bytes),
             None => Err(Error::msg("there is no compressed data")),
@@ -390,11 +399,16 @@ mod data {
         }
     }
 
+    /// Make a `JsonBlock` from a row where `data` does not have receipts
     fn json_block(
         logger: &Logger,
-        (hash, number, parent_hash, data): (BlockHash, i64, BlockHash, BlockData),
+        (hash, number, parent_hash, (data, data_zstd)): (BlockHash, i64, BlockHash, BlockData),
     ) -> Option<JsonBlock> {
-        let data = block_data(logger, number, hash.as_slice(), data).map(without_receipts)?;
+        let data = if zstd::is_placeholder(&data) {
+            without_receipts(uncompress(logger, number, hash.as_slice(), data_zstd)?)
+        } else {
+            data
+        };
         Some(JsonBlock::new(
             BlockPtr::new(hash, number as i32),
             parent_hash,
