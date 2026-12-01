@@ -399,6 +399,9 @@ impl BlocksCompressor {
              select 'it has privileges for the column ' || attname
                from pg_attribute, t where attrelid = t.oid and attacl is not null
              union all
+             select 'it is the target of a subscription'
+               from pg_subscription_rel, t where srrelid = t.oid
+             union all
              select 'it is part of the publication ' || pubname
                from pg_publication_tables
               where schemaname = '{nsp}' and tablename = 'blocks'",
@@ -521,6 +524,9 @@ impl BlocksCompressor {
             create trigger reject_truncate
             before truncate on {blocks}
                for each statement execute function {nsp}.reject_truncate();
+            alter table {blocks}
+              enable always trigger log_block_change,
+              enable always trigger reject_truncate;
 
             insert into {state}(next_block, last_block)
             select coalesce(min(number), 0), coalesce(max(number), -1) from {blocks};
