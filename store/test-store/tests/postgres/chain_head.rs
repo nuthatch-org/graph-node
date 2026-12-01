@@ -1454,6 +1454,37 @@ fn receipts_of_compressed_block() {
 }
 
 #[test]
+fn receipts_of_compressed_block_from_new_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+        // This makes the chain store remember that there is no such column
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
+        restore_column(&store, &nsp).await;
+        assert!(receipts.unwrap().is_empty());
+
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let mut data = block.data().unwrap();
+        data["transaction_receipts"] = serde_json::json!([{
+            "transactionHash": format!("0x{}", "1".repeat(64)),
+            "transactionIndex": "0x1",
+        }]);
+        let zstd = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        insert_compressed_block(&store, &nsp, block, zstd).await;
+        let receipts = store
+            .transaction_receipts_in_block(&block.block_hash().as_b256())
+            .await
+            .unwrap();
+        assert_eq!(1, receipts.len());
+    })
+}
+
+#[test]
 /// Tests only query correctness. No data is involved.
 fn test_transaction_receipts_in_block_function() {
     let chain = vec![];
