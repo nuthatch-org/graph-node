@@ -94,7 +94,7 @@ impl BlockRow {
             return Ok(());
         };
         anyhow::ensure!(
-            decompress(&data_zstd)? == self.data,
+            decompress::<json::Value>(&data_zstd)? == self.data,
             "uncompressing the block produces different data"
         );
         self.data = data;
@@ -1029,7 +1029,8 @@ mod tests {
         let mut act = row(block.clone(), Some(vec![1, 2, 3]));
         act.compress(compression).unwrap();
         assert!(is_placeholder(&act.data));
-        assert_eq!(block, decompress(act.data_zstd.as_ref().unwrap()).unwrap());
+        let data_zstd = act.data_zstd.as_ref().unwrap();
+        assert_eq!(block, decompress::<json::Value>(data_zstd).unwrap());
 
         // Compressing it again does not change anything
         let (data, data_zstd) = (act.data.clone(), act.data_zstd.clone());
