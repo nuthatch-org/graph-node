@@ -125,6 +125,12 @@ override this value. The possible values are
 - `"zstd:<level>"`: compress blocks with zstd before storing them, at a level
   from 1 to 19. We recommend `"zstd:1"` since higher levels use a lot more CPU.
 
+For chains that were added by an older version of `graph-node`, setting this
+to anything other than `"none"` adds a column to the chain's `blocks` table.
+That requires that the database user owns the table, and locks the table for a
+moment. If `graph-node` can not get that lock within 2 seconds, it tries again
+later and stores blocks uncompressed until that succeeds.
+
 Only blocks that are written after changing this setting are affected; blocks
 that are already in the cache can be read regardless of the setting. Before
 setting this to anything other than `"none"`, all nodes must run a version of
