@@ -205,9 +205,13 @@ impl BlocksCompressor {
         res: Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         let unlocked = advisory_lock::unlock_compressing(conn, self.lock_id()?).await;
-        let res = res?;
-        unlocked?;
-        Ok(res)
+        match (res, unlocked) {
+            (Ok(res), Ok(())) => Ok(res),
+            (Ok(_), Err(e)) | (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(unlock)) => {
+                Err(anyhow!("{e:#}; releasing the lock failed, too: {unlock:#}").into())
+            }
+        }
     }
 
     /// Run `step` in a transaction that gives up quickly if it can't get a lock,
