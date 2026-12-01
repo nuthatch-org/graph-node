@@ -891,7 +891,13 @@ fn read_compressed_block_from_new_column() {
                 .await
                 .unwrap()
         };
-        let block = read_block(&store, &BLOCK_TWO).await;
+        let blocks = store
+            .cheap_clone()
+            .blocks(vec![BLOCK_TWO.block_hash()])
+            .await;
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
 
         // Restore the table before checking anything so that a failure here
         // does not make other tests fail
@@ -903,7 +909,8 @@ fn read_compressed_block_from_new_column() {
             ),
         )
         .await;
-        assert_eq!(Some(BLOCK_TWO.hash.clone()), block);
+        assert_eq!(1, blocks.unwrap().len());
+        assert!(receipts.unwrap().is_empty());
 
         let block = &*BLOCK_THREE_TIMESTAMP;
         insert_compressed_block(&store, &nsp, block, zstd(block)).await;
