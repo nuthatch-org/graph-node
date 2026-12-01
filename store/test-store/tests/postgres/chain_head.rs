@@ -1096,6 +1096,63 @@ fn store_blocks_uncompressed_while_column_is_missing() {
 }
 
 #[test]
+fn receipts_of_compressed_block() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let receipt = |index: &str, status: serde_json::Value| {
+            serde_json::json!({
+                "transactionHash": format!("0x{}", index.repeat(64)),
+                "transactionIndex": format!("0x{index}"),
+                "blockHash": format!("0x{}", block.hash),
+                "blockNumber": "0x3",
+                "gasUsed": "0x5208",
+                "status": status,
+            })
+        };
+        let mut data = block.data().unwrap();
+        data["transaction_receipts"] = serde_json::json!([
+            receipt("1", serde_json::json!("0x1")),
+            receipt("2", serde_json::json!("0x0")),
+            receipt("3", serde_json::Value::Null),
+        ]);
+        let read_receipts = async || {
+            store
+                .transaction_receipts_in_block(&block.block_hash().as_b256())
+                .await
+                .unwrap()
+        };
+
+        // Leave outdated compressed data behind that must be ignored
+        insert_compressed_block(&store, &nsp, block, b"outdated".to_vec()).await;
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data = '{data}' where number = 3"),
+        )
+        .await;
+        let uncompressed = read_receipts().await;
+        let status: Vec<_> = uncompressed.iter().map(|receipt| receipt.status).collect();
+        assert_eq!(vec![true, false, true], status);
+
+        execute(&store, format!("delete from {nsp}.blocks where number = 3")).await;
+        let zstd = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        insert_compressed_block(&store, &nsp, block, zstd).await;
+        assert_eq!(uncompressed, read_receipts().await);
+
+        // Nobody can read the receipts of a damaged block
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data_zstd = '\\x00' where number = 3"),
+        )
+        .await;
+        assert!(read_receipts().await.is_empty());
+    })
+}
+
+#[test]
 /// Tests only query correctness. No data is involved.
 fn test_transaction_receipts_in_block_function() {
     let chain = vec![];
