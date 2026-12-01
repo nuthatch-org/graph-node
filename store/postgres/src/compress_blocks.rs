@@ -1,0 +1,846 @@
+//! Compress blocks that are already in the block cache. We copy them to a new
+//! table while the chain is in use and have a trigger log which blocks change in
+//! the meantime. At the end, we apply these changes and swap the tables.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, anyhow};
+use diesel::sql_query;
+use diesel::sql_types::{Array, BigInt, Bool, Bytea, Jsonb, Nullable, Text};
+use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
+use graph::prelude::{Error, StoreError, serde_json as json};
+
+use crate::block_compression::{BlockCompression, decompress, is_placeholder};
+use crate::vid_batcher::AdaptiveBatchSize;
+use crate::{AsyncPgConnection, advisory_lock, catalog, copy};
+
+/// Blocks can be large, and we hold a whole batch in memory
+const MAX_BATCH_SIZE: i64 = 100;
+const INITIAL_BATCH_SIZE: i64 = 10;
+/// How long we want one batch to take
+const BATCH_DURATION: Duration = Duration::from_secs(1);
+
+/// While we wait for a lock on the blocks table, queries that need a conflicting
+/// lock have to wait, too. Give up quickly, and try again after a while
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_LOCK_ATTEMPTS: usize = 60;
+
+/// Do not swap tables if there are more changes than this left to apply since
+/// nobody can use the blocks table while we do that
+const MAX_CHANGES_FOR_SWAP: i64 = 500;
+
+pub struct CompressBlocksRequest {
+    pub compression: BlockCompression,
+    /// How many bytes of compressed blocks to write per second at most
+    pub max_bytes_per_second: u64,
+    /// Whether to start using the compressed blocks once all have been copied
+    pub swap: bool,
+}
+
+/// How far compressing blocks has gotten
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompressBlocksProgress {
+    /// All blocks with a smaller number have been copied
+    pub next_block: i64,
+    /// The last block that needs to be copied
+    pub last_block: i64,
+    /// The number of blocks that have been copied since we started
+    pub blocks: usize,
+    /// How much was written for these blocks
+    pub bytes: u64,
+}
+
+/// What is known about compressing the blocks of a chain
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompressBlocksStatus {
+    NotStarted,
+    Running(CompressBlocksProgress),
+    /// The table that was replaced still exists
+    Finished,
+}
+
+pub trait CompressBlocksReporter: Send {
+    fn message(&mut self, msg: &str);
+    fn copied(&mut self, progress: &CompressBlocksProgress);
+}
+
+#[derive(QueryableByName)]
+struct BlockRow {
+    #[diesel(sql_type = Bytea)]
+    hash: Vec<u8>,
+    #[diesel(sql_type = BigInt)]
+    number: i64,
+    #[diesel(sql_type = Bytea)]
+    parent_hash: Vec<u8>,
+    #[diesel(sql_type = Jsonb)]
+    data: json::Value,
+    #[diesel(sql_type = Nullable<Bytea>)]
+    data_zstd: Option<Vec<u8>>,
+}
+
+impl BlockRow {
+    /// Compress the block unless it already is. Blocks that can not be compressed
+    /// are left as they are
+    fn compress(&mut self, compression: BlockCompression) -> Result<(), Error> {
+        if is_placeholder(&self.data) {
+            return Ok(());
+        }
+        self.data_zstd = None;
+        let Some((data, data_zstd)) = compression.encode(&self.data)? else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            decompress(&data_zstd)? == self.data,
+            "uncompressing the block produces different data"
+        );
+        self.data = data;
+        self.data_zstd = Some(data_zstd);
+        Ok(())
+    }
+
+    fn bytes(&self) -> u64 {
+        match &self.data_zstd {
+            Some(data_zstd) => data_zstd.len() as u64,
+            None => self.data.to_string().len() as u64,
+        }
+    }
+}
+
+#[derive(QueryableByName)]
+struct StateRow {
+    #[diesel(sql_type = BigInt)]
+    next_block: i64,
+    #[diesel(sql_type = BigInt)]
+    last_block: i64,
+}
+
+#[derive(QueryableByName)]
+struct Number {
+    #[diesel(sql_type = Nullable<BigInt>)]
+    number: Option<i64>,
+}
+
+async fn is_true(conn: &mut AsyncPgConnection, query: String) -> Result<bool, StoreError> {
+    #[derive(QueryableByName)]
+    struct Res {
+        #[diesel(sql_type = Bool)]
+        res: bool,
+    }
+
+    Ok(sql_query(query).get_result::<Res>(conn).await?.res)
+}
+
+async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i64>, StoreError> {
+    Ok(sql_query(query).get_result::<Number>(conn).await?.number)
+}
+
+fn is_lock_timeout(e: &StoreError) -> bool {
+    e.to_string().contains("lock timeout")
+}
+
+/// Something that needs a lock that conflicts with using the blocks table
+enum Step {
+    Execute(String),
+    Swap(BlockCompression),
+}
+
+/// Compress the blocks in the table `{nsp}.blocks`
+pub(crate) struct BlocksCompressor {
+    nsp: String,
+    /// The table with the blocks
+    blocks: String,
+    /// The table to which we copy blocks
+    new: String,
+    /// The hashes of blocks that changed after we started copying
+    log: String,
+    /// How far we got copying blocks
+    state: String,
+    /// The table that was replaced
+    old: String,
+}
+
+impl BlocksCompressor {
+    pub(crate) fn new(nsp: &str) -> Self {
+        BlocksCompressor {
+            nsp: nsp.to_string(),
+            blocks: format!("{nsp}.blocks"),
+            new: format!("{nsp}.blocks_new"),
+            log: format!("{nsp}.blocks_new_log"),
+            state: format!("{nsp}.blocks_new_state"),
+            old: format!("{nsp}.blocks_old"),
+        }
+    }
+
+    /// The number in the name of the namespace, which is unique in a database
+    fn lock_id(&self) -> Result<i32, StoreError> {
+        self.nsp
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .map_err(|_| anyhow!("unexpected name for a namespace: {}", self.nsp).into())
+    }
+
+    async fn exists(&self, conn: &mut AsyncPgConnection, table: &str) -> Result<bool, StoreError> {
+        is_true(
+            conn,
+            format!("select to_regclass('{table}') is not null as res"),
+        )
+        .await
+    }
+
+    /// Make sure that nobody else compresses these blocks
+    async fn lock(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        if advisory_lock::try_lock_compressing(conn, self.lock_id()?).await? {
+            Ok(())
+        } else {
+            Err(anyhow!("another process is compressing {}", self.blocks).into())
+        }
+    }
+
+    /// Release the lock from `lock` and return `res`
+    async fn unlock<R>(
+        &self,
+        conn: &mut AsyncPgConnection,
+        res: Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let unlocked = advisory_lock::unlock_compressing(conn, self.lock_id()?).await;
+        let res = res?;
+        unlocked?;
+        Ok(res)
+    }
+
+    /// Run `step` in a transaction that gives up quickly if it can't get a lock,
+    /// and try that several times
+    async fn run_step(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        step: &Step,
+    ) -> Result<bool, StoreError> {
+        let mut attempt = 1;
+        loop {
+            let res = conn
+                .transaction::<_, StoreError, _>(async |conn| {
+                    conn.batch_execute(&format!(
+                        "set local lock_timeout = {}",
+                        LOCK_TIMEOUT.as_millis()
+                    ))
+                    .await?;
+                    match step {
+                        Step::Execute(sql) => {
+                            conn.batch_execute(sql).await?;
+                            Ok(true)
+                        }
+                        Step::Swap(compression) => self.try_swap(conn, *compression).await,
+                    }
+                })
+                .await;
+            match res {
+                Err(e) if is_lock_timeout(&e) && attempt < MAX_LOCK_ATTEMPTS => {
+                    reporter.message(&format!(
+                        "could not lock {}; trying again in {}s",
+                        self.blocks,
+                        LOCK_RETRY_INTERVAL.as_secs()
+                    ));
+                    attempt += 1;
+                    tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+                }
+                res => return res,
+            }
+        }
+    }
+
+    pub(crate) async fn status(
+        &self,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<CompressBlocksStatus, StoreError> {
+        if self.exists(conn, &self.state).await? {
+            let state = self.load_state(conn).await?;
+            Ok(CompressBlocksStatus::Running(state))
+        } else if self.exists(conn, &self.old).await? {
+            Ok(CompressBlocksStatus::Finished)
+        } else {
+            Ok(CompressBlocksStatus::NotStarted)
+        }
+    }
+
+    /// Compress all blocks. If an earlier run did not finish, continue it
+    pub(crate) async fn run(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        if req.compression == BlockCompression::None {
+            return Err(anyhow!("can not compress blocks without compression").into());
+        }
+        self.lock(conn).await?;
+        let res = self.run_locked(conn, req, reporter).await;
+        self.unlock(conn, res).await
+    }
+
+    async fn run_locked(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        match self.status(conn).await? {
+            CompressBlocksStatus::NotStarted => {
+                self.check(conn).await?;
+                let step = self.setup(conn).await?;
+                self.run_step(conn, reporter, &step).await?;
+            }
+            CompressBlocksStatus::Running(_) => reporter.message("continuing an earlier run"),
+            CompressBlocksStatus::Finished => {
+                return Err(anyhow!(
+                    "{} was already compressed; drop {} before compressing it again",
+                    self.blocks,
+                    self.old
+                )
+                .into());
+            }
+        }
+        self.copy(conn, req, reporter).await?;
+        if !req.swap {
+            return Ok(());
+        }
+
+        reporter.message("creating index");
+        conn.batch_execute(&format!(
+            "create index if not exists blocks_new_number on {new} using btree(number);
+             analyze {new}",
+            new = self.new
+        ))
+        .await?;
+
+        reporter.message("swapping tables");
+        self.swap(conn, req, reporter).await
+    }
+
+    /// Remove everything that an unfinished run created
+    pub(crate) async fn abort(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let step = Step::Execute(format!(
+            "{} drop table if exists {}, {}, {}",
+            self.drop_triggers(),
+            self.new,
+            self.log,
+            self.state
+        ));
+        self.lock(conn).await?;
+        let res = self.run_step(conn, reporter, &step).await;
+        self.unlock(conn, res).await?;
+        Ok(())
+    }
+
+    /// Remove the table that was replaced. Return `false` if there is no such table
+    pub(crate) async fn drop_old(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<bool, StoreError> {
+        if !self.exists(conn, &self.old).await? {
+            return Ok(false);
+        }
+        let step = Step::Execute(format!("drop table {}", self.old));
+        self.lock(conn).await?;
+        let res = self.run_step(conn, reporter, &step).await;
+        self.unlock(conn, res).await
+    }
+
+    /// Check that replacing the table does not break anything
+    async fn check(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        #[derive(QueryableByName)]
+        struct Problem {
+            #[diesel(sql_type = Text)]
+            problem: String,
+        }
+
+        let query = format!(
+            "with t as (select * from pg_class where oid = '{blocks}'::regclass)
+             select 'it is not a regular table' as problem
+               from t where relkind <> 'r' or relispartition or relhassubclass
+             union all
+             select 'it uses row level security' from t where relrowsecurity
+             union all
+             select 'it has the trigger ' || tgname
+               from pg_trigger, t where tgrelid = t.oid and not tgisinternal
+             union all
+             select 'it has the rule ' || rulename
+               from pg_rewrite, t where ev_class = t.oid
+             union all
+             select 'it is used by ' || r.ev_class::regclass
+               from pg_depend d, pg_rewrite r, t
+              where d.refobjid = t.oid and d.classid = 'pg_rewrite'::regclass
+                and r.oid = d.objid and r.ev_class <> t.oid
+             union all
+             select 'it has the foreign key ' || conname
+               from pg_constraint, t
+              where contype = 'f' and (conrelid = t.oid or confrelid = t.oid)
+             union all
+             select 'it has the additional index ' || c.relname
+               from pg_index i, pg_class c, t
+              where i.indrelid = t.oid and c.oid = i.indexrelid
+                and c.relname not in ('blocks_pkey', 'blocks_number')
+             union all
+             select 'it does not have the index ' || name
+               from unnest(array['blocks_pkey', 'blocks_number']) as name
+              where to_regclass('{nsp}.' || name) is null
+             union all
+             select 'it has privileges for the column ' || attname
+               from pg_attribute, t where attrelid = t.oid and attacl is not null
+             union all
+             select 'it is part of the publication ' || pubname
+               from pg_publication_tables
+              where schemaname = '{nsp}' and tablename = 'blocks'",
+            blocks = self.blocks,
+            nsp = self.nsp
+        );
+        let problems: Vec<_> = sql_query(query)
+            .load::<Problem>(conn)
+            .await?
+            .into_iter()
+            .map(|p| p.problem)
+            .collect();
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("can not compress {}: {}", self.blocks, problems.join(", ")).into())
+        }
+    }
+
+    /// Return the step that creates the tables we need and starts logging changes
+    async fn setup(&self, conn: &mut AsyncPgConnection) -> Result<Step, StoreError> {
+        let Self {
+            nsp,
+            blocks,
+            new,
+            log,
+            state,
+            ..
+        } = self;
+
+        let add_column = if catalog::table_has_column(conn, nsp, "blocks", "data_zstd").await? {
+            String::new()
+        } else {
+            format!(
+                "alter table {blocks}
+                   add column if not exists data_zstd bytea,
+                   alter column data_zstd set storage external;"
+            )
+        };
+
+        // The `like` clause leaves out the owner, privileges, storage
+        // parameters, and statistics targets
+        let ddl = format!(
+            "
+            {add_column}
+            select set_config('default_tablespace',
+                              coalesce((select t.spcname
+                                          from pg_class c, pg_tablespace t
+                                         where c.oid = '{blocks}'::regclass
+                                           and t.oid = c.reltablespace), ''), true);
+            create table {new} (like {blocks} including all excluding indexes);
+            alter table {new} add constraint blocks_new_pkey primary key (hash);
+            create table {log} (
+              id   bigint generated always as identity primary key,
+              hash bytea not null
+            );
+            create table {state} (
+              next_block int8 not null,
+              last_block int8 not null
+            );
+            do $$
+            declare
+              src constant regclass := '{blocks}';
+              opts text;
+              rec record;
+            begin
+              select string_agg(prefix || split_part(opt, '=', 1) || ' = '
+                                || quote_literal(substr(opt, strpos(opt, '=') + 1)), ', ')
+                into opts
+                from (select '' as prefix, unnest(reloptions) as opt
+                        from pg_class where oid = src
+                      union all
+                      select 'toast.', unnest(t.reloptions)
+                        from pg_class c, pg_class t
+                       where c.oid = src and t.oid = c.reltoastrelid) o;
+              if opts is not null then
+                execute 'alter table {new} set (' || opts || ')';
+              end if;
+              for rec in select attname, attstattarget
+                           from pg_attribute
+                          where attrelid = src and attnum > 0 and attstattarget >= 0 loop
+                execute format('alter table {new} alter column %I set statistics %s',
+                               rec.attname, rec.attstattarget);
+              end loop;
+              for rec in select a.privilege_type, a.is_grantable,
+                                case when a.grantee = 0 then 'public'
+                                     else quote_ident(pg_get_userbyid(a.grantee)) end as grantee
+                           from pg_class c, aclexplode(c.relacl) a
+                          where c.oid = src and a.grantee <> c.relowner loop
+                execute format('grant %s on {new} to %s %s', rec.privilege_type, rec.grantee,
+                               case when rec.is_grantable then 'with grant option' else '' end);
+              end loop;
+              for rec in select pg_get_userbyid(relowner) as owner
+                           from pg_class
+                          where oid = src and pg_get_userbyid(relowner) <> current_user loop
+                execute format('alter table {new} owner to %I', rec.owner);
+              end loop;
+            end $$;
+
+            create function {nsp}.log_block_change() returns trigger
+              language plpgsql security definer set search_path = pg_catalog as $$
+            begin
+              if tg_op in ('INSERT', 'UPDATE') then
+                insert into {log}(hash) values (new.hash);
+              end if;
+              if tg_op = 'DELETE' or (tg_op = 'UPDATE' and old.hash <> new.hash) then
+                insert into {log}(hash) values (old.hash);
+              end if;
+              return null;
+            end $$;
+            create function {nsp}.reject_truncate() returns trigger
+              language plpgsql as $$
+            begin
+              raise exception 'can not truncate {blocks} while its blocks are being compressed';
+            end $$;
+            create trigger log_block_change
+             after insert or update or delete on {blocks}
+               for each row execute function {nsp}.log_block_change();
+            create trigger reject_truncate
+            before truncate on {blocks}
+               for each statement execute function {nsp}.reject_truncate();
+
+            insert into {state}(next_block, last_block)
+            select coalesce(min(number), 0), coalesce(max(number), -1) from {blocks};
+            "
+        );
+        Ok(Step::Execute(ddl))
+    }
+
+    fn drop_triggers(&self) -> String {
+        format!(
+            "drop trigger if exists log_block_change on {blocks};
+             drop trigger if exists reject_truncate on {blocks};
+             drop function if exists {nsp}.log_block_change();
+             drop function if exists {nsp}.reject_truncate();",
+            blocks = self.blocks,
+            nsp = self.nsp
+        )
+    }
+
+    async fn load_state(
+        &self,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let StateRow {
+            next_block,
+            last_block,
+        } = sql_query(format!("select next_block, last_block from {}", self.state))
+            .get_result(conn)
+            .await?;
+        Ok(CompressBlocksProgress {
+            next_block,
+            last_block,
+            ..Default::default()
+        })
+    }
+
+    /// Copy all blocks that existed when we started
+    async fn copy(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let mut progress = self.load_state(conn).await?;
+        let mut batch_size = AdaptiveBatchSize::with_size(INITIAL_BATCH_SIZE);
+        batch_size.target = BATCH_DURATION;
+
+        while progress.next_block <= progress.last_block {
+            self.wait_for_replicas(conn, reporter).await?;
+
+            // Skip over gaps in the block numbers
+            let first = number(
+                conn,
+                format!(
+                    "select min(number) as number from {} where number >= {}",
+                    self.blocks, progress.next_block
+                ),
+            )
+            .await?;
+            let Some(first) = first.filter(|first| *first <= progress.last_block) else {
+                break;
+            };
+            let last = (first + batch_size.size - 1).min(progress.last_block);
+
+            let start = Instant::now();
+            let (blocks, bytes) = conn
+                .transaction::<_, StoreError, _>(async |conn| {
+                    let rows = sql_query(format!(
+                        "select hash, number, parent_hash, data, data_zstd \
+                           from {} where number between $1 and $2",
+                        self.blocks
+                    ))
+                    .bind::<BigInt, _>(first)
+                    .bind::<BigInt, _>(last)
+                    .load::<BlockRow>(conn)
+                    .await?;
+                    let res = self.insert_compressed(conn, req.compression, rows).await?;
+                    sql_query(format!("update {} set next_block = $1", self.state))
+                        .bind::<BigInt, _>(last + 1)
+                        .execute(conn)
+                        .await?;
+                    Ok(res)
+                })
+                .await?;
+            let elapsed = start.elapsed();
+
+            progress.next_block = last + 1;
+            progress.blocks += blocks;
+            progress.bytes += bytes;
+            reporter.copied(&progress);
+
+            batch_size.adapt(elapsed);
+            batch_size.size = batch_size.size.clamp(1, MAX_BATCH_SIZE);
+
+            let min_duration =
+                Duration::from_secs_f64(bytes as f64 / req.max_bytes_per_second.max(1) as f64);
+            tokio::time::sleep(min_duration.saturating_sub(elapsed)).await;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_replicas(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let mut lag = catalog::replication_lag(conn).await?;
+        if lag > copy::MAX_REPLICATION_LAG {
+            while lag > copy::ACCEPTABLE_REPLICATION_LAG {
+                reporter.message(&format!(
+                    "replicas are lagging by {}s; pausing to let them catch up",
+                    lag.as_secs()
+                ));
+                tokio::time::sleep(copy::REPLICATION_SLEEP).await;
+                lag = catalog::replication_lag(conn).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compress `rows` and insert them into the new table. Return how many rows
+    /// there were, and how large they are
+    async fn insert_compressed(
+        &self,
+        conn: &mut AsyncPgConnection,
+        compression: BlockCompression,
+        mut rows: Vec<BlockRow>,
+    ) -> Result<(usize, u64), StoreError> {
+        let rows = graph::spawn_blocking_allow_panic(move || {
+            for row in &mut rows {
+                row.compress(compression)
+                    .with_context(|| format!("failed to compress block {}", row.number))?;
+            }
+            Ok::<_, Error>(rows)
+        })
+        .await
+        .map_err(|e| anyhow!("compressing blocks panicked: {e}"))??;
+
+        let count = rows.len();
+        let bytes = rows.iter().map(BlockRow::bytes).sum();
+        let mut hashes = Vec::with_capacity(count);
+        let mut numbers = Vec::with_capacity(count);
+        let mut parent_hashes = Vec::with_capacity(count);
+        let mut datas = Vec::with_capacity(count);
+        let mut data_zstds = Vec::with_capacity(count);
+        for row in rows {
+            hashes.push(row.hash);
+            numbers.push(row.number);
+            parent_hashes.push(row.parent_hash);
+            datas.push(row.data);
+            data_zstds.push(row.data_zstd);
+        }
+
+        sql_query(format!(
+            "insert into {}(hash, number, parent_hash, data, data_zstd) \
+             select * from unnest($1, $2, $3, $4, $5) \
+                 on conflict (hash) do nothing",
+            self.new
+        ))
+        .bind::<Array<Bytea>, _>(hashes)
+        .bind::<Array<BigInt>, _>(numbers)
+        .bind::<Array<Bytea>, _>(parent_hashes)
+        .bind::<Array<Jsonb>, _>(datas)
+        .bind::<Array<Nullable<Bytea>>, _>(data_zstds)
+        .execute(conn)
+        .await?;
+        Ok((count, bytes))
+    }
+
+    /// Apply some of the logged changes to the new table. Return `false` if there
+    /// were none. Must not run before all blocks have been copied
+    async fn apply_changes(
+        &self,
+        conn: &mut AsyncPgConnection,
+        compression: BlockCompression,
+    ) -> Result<bool, StoreError> {
+        #[derive(QueryableByName)]
+        struct Change {
+            #[diesel(sql_type = BigInt)]
+            id: i64,
+            #[diesel(sql_type = Bytea)]
+            hash: Vec<u8>,
+        }
+
+        conn.transaction::<_, StoreError, _>(async |conn| {
+            let changes = sql_query(format!(
+                "select id, hash from {} order by id limit {MAX_BATCH_SIZE}",
+                self.log
+            ))
+            .load::<Change>(conn)
+            .await?;
+            if changes.is_empty() {
+                return Ok(false);
+            }
+
+            // Reading the blocks after the log makes sure that we see all the
+            // changes we are about to remove from the log
+            let ids: Vec<_> = changes.iter().map(|change| change.id).collect();
+            let hashes: HashSet<_> = changes.into_iter().map(|change| change.hash).collect();
+            let hashes: Vec<_> = hashes.into_iter().collect();
+            let rows = sql_query(format!(
+                "select hash, number, parent_hash, data, data_zstd \
+                   from {} where hash = any($1)",
+                self.blocks
+            ))
+            .bind::<Array<Bytea>, _>(&hashes)
+            .load::<BlockRow>(conn)
+            .await?;
+
+            sql_query(format!("delete from {} where hash = any($1)", self.new))
+                .bind::<Array<Bytea>, _>(&hashes)
+                .execute(conn)
+                .await?;
+            self.insert_compressed(conn, compression, rows).await?;
+            sql_query(format!("delete from {} where id = any($1)", self.log))
+                .bind::<Array<BigInt>, _>(ids)
+                .execute(conn)
+                .await?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// How many changes still need to be applied
+    async fn count_changes(&self, conn: &mut AsyncPgConnection) -> Result<i64, StoreError> {
+        let query = format!("select count(*) as number from {}", self.log);
+        Ok(number(conn, query).await?.unwrap_or(0))
+    }
+
+    /// Apply the remaining changes and replace the blocks table with the new one
+    async fn swap(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let step = Step::Swap(req.compression);
+        loop {
+            while self.count_changes(conn).await? > MAX_BATCH_SIZE {
+                self.apply_changes(conn, req.compression).await?;
+            }
+            if self.run_step(conn, reporter, &step).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Replace the blocks table unless too much has changed. Must be run in a
+    /// transaction
+    async fn try_swap(
+        &self,
+        conn: &mut AsyncPgConnection,
+        compression: BlockCompression,
+    ) -> Result<bool, StoreError> {
+        conn.batch_execute(&format!(
+            "lock table {} in access exclusive mode",
+            self.blocks
+        ))
+        .await?;
+        if self.count_changes(conn).await? > MAX_CHANGES_FOR_SWAP {
+            return Ok(false);
+        }
+        while self.apply_changes(conn, compression).await? {}
+        conn.batch_execute(&format!(
+            "{drop_triggers}
+             drop table {log}, {state};
+             alter table {blocks} rename to blocks_old;
+             alter index {nsp}.blocks_pkey rename to blocks_old_pkey;
+             alter index {nsp}.blocks_number rename to blocks_old_number;
+             alter table {new} rename to blocks;
+             alter index {nsp}.blocks_new_pkey rename to blocks_pkey;
+             alter index {nsp}.blocks_new_number rename to blocks_number;",
+            drop_triggers = self.drop_triggers(),
+            log = self.log,
+            state = self.state,
+            blocks = self.blocks,
+            new = self.new,
+            nsp = self.nsp
+        ))
+        .await?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use json::json;
+
+    fn row(data: json::Value, data_zstd: Option<Vec<u8>>) -> BlockRow {
+        BlockRow {
+            hash: vec![1],
+            number: 1,
+            parent_hash: vec![0],
+            data,
+            data_zstd,
+        }
+    }
+
+    #[test]
+    fn compress_row() {
+        let compression = BlockCompression::Zstd(1);
+        let block = json!({ "block": { "timestamp": "0x1" }, "transaction_receipts": [] });
+
+        // Outdated compressed data is replaced
+        let mut act = row(block.clone(), Some(vec![1, 2, 3]));
+        act.compress(compression).unwrap();
+        assert!(is_placeholder(&act.data));
+        assert_eq!(block, decompress(act.data_zstd.as_ref().unwrap()).unwrap());
+
+        // Compressing it again does not change anything
+        let (data, data_zstd) = (act.data.clone(), act.data_zstd.clone());
+        act.compress(BlockCompression::Zstd(9)).unwrap();
+        assert_eq!((data, data_zstd), (act.data, act.data_zstd));
+
+        // Without a timestamp, the block is left alone
+        let block = json!({ "block": { "number": "0x1" } });
+        let mut act = row(block.clone(), Some(vec![1, 2, 3]));
+        act.compress(compression).unwrap();
+        assert_eq!((block, None), (act.data, act.data_zstd));
+    }
+
+    #[test]
+    fn lock_id_is_number_of_chain() {
+        assert_eq!(17, BlocksCompressor::new("chain17").lock_id().unwrap());
+        BlocksCompressor::new("public").lock_id().unwrap_err();
+    }
+}

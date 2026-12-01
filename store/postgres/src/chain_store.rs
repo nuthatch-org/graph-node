@@ -39,6 +39,9 @@ use graph::{ensure, internal_error};
 use self::recent_blocks_cache::RecentBlocksCache;
 use crate::AsyncPgConnection;
 use crate::block_compression::BlockCompression;
+use crate::compress_blocks::{
+    BlocksCompressor, CompressBlocksReporter, CompressBlocksRequest, CompressBlocksStatus,
+};
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{chain_head_listener::ChainHeadUpdateSender, pool::ConnectionPool};
 
@@ -3004,6 +3007,54 @@ impl ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         self.storage.truncate_block_cache(&mut conn).await?;
         Ok(())
+    }
+
+    /// Return what we need for compressing the blocks that are already stored
+    async fn blocks_compressor(
+        &self,
+    ) -> Result<(BlocksCompressor, crate::pool::PermittedConnection), StoreError> {
+        if self.storage.is_shared() {
+            return Err(StoreError::from(anyhow!(
+                "can not compress blocks for {} since its storage is shared with other chains",
+                self.chain
+            )));
+        }
+        let conn = self.pool.get_permitted().await?;
+        Ok((BlocksCompressor::new(&self.storage.to_string()), conn))
+    }
+
+    /// Compress the blocks that are already stored
+    pub async fn compress_blocks(
+        &self,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.run(&mut conn, req, reporter).await
+    }
+
+    pub async fn compress_blocks_status(&self) -> Result<CompressBlocksStatus, StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.status(&mut conn).await
+    }
+
+    /// Undo everything that an unfinished `compress_blocks` did
+    pub async fn abort_compress_blocks(
+        &self,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.abort(&mut conn, reporter).await
+    }
+
+    /// Drop the table that `compress_blocks` replaced. Return `false` if there
+    /// is no such table
+    pub async fn drop_replaced_blocks(
+        &self,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<bool, StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.drop_old(&mut conn, reporter).await
     }
 
     async fn blocks_from_store(

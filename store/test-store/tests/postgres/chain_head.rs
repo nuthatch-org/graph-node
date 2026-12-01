@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use graph::cheap_clone::CheapClone;
 use graph::prelude::alloy;
-use graph::prelude::{BlockNumber, MetricsRegistry, QueryStoreManager, QueryTarget};
+use graph::prelude::{BlockNumber, MetricsRegistry, QueryStoreManager, QueryTarget, StoreError};
 use graph::prelude::{anyhow::Error, anyhow::anyhow};
 use graph::{components::store::BlockStore as _, prelude::DeploymentHash};
 use graph::{
@@ -21,14 +21,17 @@ use graph::{
     prelude::EthereumCallCache as _,
 };
 use graph_store_postgres::Store as DieselStore;
-use graph_store_postgres::{BlockCompression, ChainStoreMetrics};
+use graph_store_postgres::{
+    BlockCompression, ChainStoreMetrics, CompressBlocksProgress, CompressBlocksReporter,
+    CompressBlocksRequest, CompressBlocksStatus,
+};
 use graph_store_postgres::{ChainStore as DieselChainStore, layout_for_tests::FAKE_NETWORK_SHARED};
 
 use test_store::block_store::{
     BLOCK_FIVE, BLOCK_FIVE_AFTER_SKIP, BLOCK_FOUR, BLOCK_FOUR_SKIPPED_2_AND_3, BLOCK_ONE,
     BLOCK_ONE_NO_PARENT, BLOCK_ONE_SIBLING, BLOCK_THREE, BLOCK_THREE_NO_PARENT,
-    BLOCK_THREE_TIMESTAMP, BLOCK_THREE_TIMESTAMP_FIREHOSE, BLOCK_TWO, BLOCK_TWO_NO_PARENT,
-    FakeBlock, FakeBlockList, GENESIS_BLOCK, NO_PARENT,
+    BLOCK_THREE_NO_TIMESTAMP, BLOCK_THREE_TIMESTAMP, BLOCK_THREE_TIMESTAMP_FIREHOSE, BLOCK_TWO,
+    BLOCK_TWO_NO_PARENT, FakeBlock, FakeBlockList, GENESIS_BLOCK, NO_PARENT,
 };
 use test_store::*;
 
@@ -688,6 +691,33 @@ async fn restore_column(store: &DieselChainStore, namespace: &str) {
     .await;
 }
 
+struct NoReporter;
+
+impl CompressBlocksReporter for NoReporter {
+    fn message(&mut self, _: &str) {}
+    fn copied(&mut self, _: &CompressBlocksProgress) {}
+}
+
+async fn compress_blocks(store: &DieselChainStore, swap: bool) -> Result<(), StoreError> {
+    let req = CompressBlocksRequest {
+        compression: BlockCompression::Zstd(1),
+        max_bytes_per_second: 1_000_000_000,
+        swap,
+    };
+    store.compress_blocks(&req, &mut NoReporter).await
+}
+
+/// Read a block in a way that can not use anything that is cached in memory
+async fn read_stored_block(store: &DieselChainStore, block: &FakeBlock) -> Option<String> {
+    read_block(&compressing_store(store, BlockCompression::None), block).await
+}
+
+/// Undo everything that compressing blocks might have done
+async fn undo_compress_blocks(store: &DieselChainStore) {
+    store.abort_compress_blocks(&mut NoReporter).await.unwrap();
+    store.drop_replaced_blocks(&mut NoReporter).await.unwrap();
+}
+
 /// Return the storage type of the column for compressed blocks if it exists
 async fn column_storage(store: &DieselChainStore, namespace: &str) -> Option<String> {
     use diesel::OptionalExtension as _;
@@ -1091,6 +1121,207 @@ fn store_blocks_uncompressed_while_column_is_missing() {
         assert_eq!(
             Some(BLOCK_THREE_TIMESTAMP.hash.clone()),
             read_block(&store, &BLOCK_THREE_TIMESTAMP).await
+        );
+    })
+}
+
+#[test]
+fn compress_existing_blocks() {
+    let chain = vec![
+        &*GENESIS_BLOCK,
+        &*BLOCK_ONE,
+        &*BLOCK_TWO,
+        &*BLOCK_THREE_NO_TIMESTAMP,
+        &*BLOCK_FOUR,
+    ];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            compress_blocks(&store, true).await.unwrap_err();
+            return;
+        };
+        undo_compress_blocks(&store).await;
+        execute(
+            &store,
+            format!(
+                "alter table {nsp}.blocks set (fillfactor = 90, toast.autovacuum_enabled = on)"
+            ),
+        )
+        .await;
+
+        compress_blocks(&store, true).await.unwrap();
+        for block in [&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO, &*BLOCK_FOUR] {
+            let raw = raw_block(&store, &nsp, block).await;
+            assert!(raw.is_compressed(), "{} is not compressed", block.number);
+            assert_eq!(
+                Some(block.hash.clone()),
+                read_stored_block(&store, block).await
+            );
+        }
+        let raw = raw_block(&store, &nsp, &BLOCK_THREE_NO_TIMESTAMP).await;
+        assert_eq!(BLOCK_THREE_NO_TIMESTAMP.data().unwrap(), raw.data);
+        assert_eq!(None, raw.data_zstd);
+
+        // The new table is set up like the one it replaced
+        assert_eq!(Some("e".to_string()), column_storage(&store, &nsp).await);
+        for check in [
+            "select 1 from pg_class c, pg_class t
+              where c.oid = '{nsp}.blocks'::regclass and t.oid = c.reltoastrelid
+                and c.reloptions = '{fillfactor=90}'
+                and t.reloptions = '{autovacuum_enabled=on}'",
+            "select 1 from pg_constraint
+              where conrelid = '{nsp}.blocks'::regclass and conname = 'blocks_pkey'",
+            "select 1 from pg_index
+              where indrelid = '{nsp}.blocks'::regclass
+                and indexrelid = '{nsp}.blocks_number'::regclass",
+        ] {
+            let mut conn = store.get_conn_for_test().await.unwrap();
+            let found = diesel::sql_query(check.replace("{nsp}", &nsp))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(1, found, "{check}");
+        }
+
+        // Do not overwrite the table that was replaced
+        assert_eq!(
+            CompressBlocksStatus::Finished,
+            store.compress_blocks_status().await.unwrap()
+        );
+        compress_blocks(&store, true).await.unwrap_err();
+        assert!(store.drop_replaced_blocks(&mut NoReporter).await.unwrap());
+        assert!(!store.drop_replaced_blocks(&mut NoReporter).await.unwrap());
+        assert_eq!(
+            CompressBlocksStatus::NotStarted,
+            store.compress_blocks_status().await.unwrap()
+        );
+
+        // Compressing blocks that are already compressed leaves them as they are
+        compress_blocks(&store, true).await.unwrap();
+        assert!(raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        assert_eq!(
+            Some(BLOCK_TWO.hash.clone()),
+            read_stored_block(&store, &BLOCK_TWO).await
+        );
+        execute(
+            &store,
+            format!("alter table {nsp}.blocks reset (fillfactor, toast.autovacuum_enabled)"),
+        )
+        .await;
+        undo_compress_blocks(&store).await;
+    })
+}
+
+#[test]
+fn compress_blocks_that_change() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO, &*BLOCK_FOUR];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        undo_compress_blocks(&store).await;
+        compress_blocks(&store, false).await.unwrap();
+        assert!(!raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+
+        // Add, change and delete blocks after they have been copied
+        store
+            .upsert_block(Arc::new(BLOCK_THREE.clone()))
+            .await
+            .unwrap();
+        execute(
+            &store,
+            format!(
+                "update {nsp}.blocks
+                    set data = jsonb_set(data, '{{block,extraData}}', '\"0x17\"')
+                  where number = 1"
+            ),
+        )
+        .await;
+        execute(
+            &store,
+            format!("update {nsp}.blocks set hash = '\\xdead' where number = 4"),
+        )
+        .await;
+        let deleted = BLOCK_TWO.block_hash().as_b256();
+        store.delete_blocks(&[&deleted]).await.unwrap();
+
+        // Emptying the table would go unnoticed
+        store.truncate_block_cache().await.unwrap_err();
+
+        compress_blocks(&store, true).await.unwrap();
+        assert!(raw_block(&store, &nsp, &BLOCK_THREE).await.is_compressed());
+        let raw = raw_block(&store, &nsp, &BLOCK_ONE).await;
+        let block = zstd::stream::decode_all(raw.data_zstd.unwrap().as_slice()).unwrap();
+        let block: serde_json::Value = serde_json::from_slice(&block).unwrap();
+        assert_eq!("0x17", block["block"]["extraData"]);
+        assert_eq!(None, read_stored_block(&store, &BLOCK_TWO).await);
+        assert_eq!(None, read_stored_block(&store, &BLOCK_FOUR).await);
+
+        #[derive(diesel::QueryableByName)]
+        struct Hash {
+            #[diesel(sql_type = diesel::sql_types::Bytea)]
+            hash: Vec<u8>,
+        }
+        let mut conn = store.get_conn_for_test().await.unwrap();
+        let Hash { hash } =
+            diesel::sql_query(format!("select hash from {nsp}.blocks where number = 4"))
+                .get_result(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(vec![0xde, 0xad], hash);
+        std::mem::drop(conn);
+
+        // Nothing keeps us from emptying the table now
+        store.truncate_block_cache().await.unwrap();
+        undo_compress_blocks(&store).await;
+    })
+}
+
+#[test]
+fn abort_compressing_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        undo_compress_blocks(&store).await;
+        compress_blocks(&store, false).await.unwrap();
+        let CompressBlocksStatus::Running(progress) = store.compress_blocks_status().await.unwrap()
+        else {
+            panic!("compressing blocks was not started");
+        };
+        assert_eq!((3, 2), (progress.next_block, progress.last_block));
+
+        store.abort_compress_blocks(&mut NoReporter).await.unwrap();
+        assert_eq!(
+            CompressBlocksStatus::NotStarted,
+            store.compress_blocks_status().await.unwrap()
+        );
+        assert!(!raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        store.truncate_block_cache().await.unwrap();
+    })
+}
+
+#[test]
+fn refuse_to_compress_blocks_used_by_view() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        undo_compress_blocks(&store).await;
+        execute(
+            &store,
+            format!("create view {nsp}.blocks_view as select hash from {nsp}.blocks"),
+        )
+        .await;
+        let res = compress_blocks(&store, true).await;
+        execute(&store, format!("drop view {nsp}.blocks_view")).await;
+
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("blocks_view"), "unexpected error: {msg}");
+        assert_eq!(
+            CompressBlocksStatus::NotStarted,
+            store.compress_blocks_status().await.unwrap()
         );
     })
 }
