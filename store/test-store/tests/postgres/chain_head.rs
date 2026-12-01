@@ -968,6 +968,28 @@ fn read_damaged_compressed_block() {
             .await
             .unwrap();
         assert!(ancestor.is_none());
+
+        for (block, damaged) in [
+            (block, true),
+            (&*BLOCK_FOUR, false),
+            (&*BLOCK_TWO, false),
+            (&*BLOCK_FIVE, false),
+        ] {
+            let act = store
+                .is_damaged_block(&block.block_hash().as_b256())
+                .await
+                .unwrap();
+            assert_eq!(damaged, act, "block {}", block.number);
+        }
+
+        // A block without any compressed data is damaged, too
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data_zstd = null where number = 4"),
+        )
+        .await;
+        let hash = BLOCK_FOUR.block_hash().as_b256();
+        assert!(store.is_damaged_block(&hash).await.unwrap());
     })
 }
 
@@ -1024,9 +1046,16 @@ fn read_compressed_block_from_new_column() {
             return;
         };
         let store = store_without_column(&store, &diesel_store, &nsp).await;
-        let block = read_block(&store, &BLOCK_TWO).await;
+        let blocks = store
+            .cheap_clone()
+            .blocks(vec![BLOCK_TWO.block_hash()])
+            .await;
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
         restore_column(&store, &nsp).await;
-        assert_eq!(Some(BLOCK_TWO.hash.clone()), block);
+        assert_eq!(1, blocks.unwrap().len());
+        assert!(receipts.unwrap().is_empty());
 
         let block = &*BLOCK_THREE_TIMESTAMP;
         insert_compressed_block(&store, &nsp, block, zstd(block)).await;
