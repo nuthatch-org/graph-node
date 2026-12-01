@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use diesel::sql_query;
 use diesel::sql_types::{Array, BigInt, Bool, Bytea, Jsonb, Nullable, Text};
 use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
@@ -81,8 +81,8 @@ struct BlockRow {
 }
 
 impl BlockRow {
-    /// Compress the block unless it already is. Blocks that can not be compressed
-    /// are left as they are
+    /// Compress the block unless it already is. If that fails, the block is left
+    /// uncompressed
     fn compress(&mut self, compression: BlockCompression) -> Result<(), Error> {
         if is_placeholder(&self.data) {
             return Ok(());
@@ -138,6 +138,22 @@ async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i6
 
 fn is_lock_timeout(e: &StoreError) -> bool {
     e.to_string().contains("lock timeout")
+}
+
+/// What we wrote for a batch of blocks
+struct Written {
+    blocks: usize,
+    bytes: u64,
+    /// Why some blocks were not compressed
+    problems: Vec<String>,
+}
+
+impl Written {
+    fn report_problems(&self, reporter: &mut dyn CompressBlocksReporter) {
+        for problem in &self.problems {
+            reporter.message(problem);
+        }
+    }
 }
 
 /// Something that needs a lock that conflicts with using the blocks table
@@ -608,7 +624,7 @@ impl BlocksCompressor {
             let last = (first + batch_size.size - 1).min(progress.last_block);
 
             let start = Instant::now();
-            let (blocks, bytes) = conn
+            let written = conn
                 .transaction::<_, StoreError, _>(async |conn| {
                     let rows = sql_query(format!(
                         "select hash, number, parent_hash, data, data_zstd \
@@ -626,16 +642,18 @@ impl BlocksCompressor {
                 .await?;
             let elapsed = start.elapsed();
 
+            written.report_problems(reporter);
             progress.next_block = last + 1;
-            progress.blocks += blocks;
-            progress.bytes += bytes;
+            progress.blocks += written.blocks;
+            progress.bytes += written.bytes;
             reporter.copied(&progress);
 
             batch_size.adapt(elapsed);
             batch_size.size = batch_size.size.clamp(1, MAX_BATCH_SIZE);
 
-            let min_duration =
-                Duration::from_secs_f64(bytes as f64 / req.max_bytes_per_second.max(1) as f64);
+            let min_duration = Duration::from_secs_f64(
+                written.bytes as f64 / req.max_bytes_per_second.max(1) as f64,
+            );
             tokio::time::sleep(min_duration.saturating_sub(elapsed)).await;
         }
 
@@ -667,23 +685,24 @@ impl BlocksCompressor {
         Ok(())
     }
 
-    /// Compress `rows` and insert them into the new table. Return how many rows
-    /// there were, and how large they are
+    /// Compress `rows` and insert them into the new table
     async fn insert_compressed(
         &self,
         conn: &mut AsyncPgConnection,
         compression: BlockCompression,
         mut rows: Vec<BlockRow>,
-    ) -> Result<(usize, u64), StoreError> {
-        let rows = graph::spawn_blocking_allow_panic(move || {
+    ) -> Result<Written, StoreError> {
+        let (rows, problems) = graph::spawn_blocking_allow_panic(move || {
+            let mut problems = Vec::new();
             for row in &mut rows {
-                row.compress(compression)
-                    .with_context(|| format!("failed to compress block {}", row.number))?;
+                if let Err(e) = row.compress(compression) {
+                    problems.push(format!("left block {} uncompressed: {e:#}", row.number));
+                }
             }
-            Ok::<_, Error>(rows)
+            (rows, problems)
         })
         .await
-        .map_err(|e| anyhow!("compressing blocks panicked: {e}"))??;
+        .map_err(|e| anyhow!("compressing blocks panicked: {e}"))?;
 
         let count = rows.len();
         let bytes = rows.iter().map(BlockRow::bytes).sum();
@@ -713,16 +732,20 @@ impl BlocksCompressor {
         .bind::<Array<Nullable<Bytea>>, _>(data_zstds)
         .execute(conn)
         .await?;
-        Ok((count, bytes))
+        Ok(Written {
+            blocks: count,
+            bytes,
+            problems,
+        })
     }
 
-    /// Apply some of the logged changes to the new table. Return `false` if there
+    /// Apply some of the logged changes to the new table. Return `None` if there
     /// were none. Must not run before all blocks have been copied
     async fn apply_changes(
         &self,
         conn: &mut AsyncPgConnection,
         compression: BlockCompression,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<Written>, StoreError> {
         #[derive(QueryableByName)]
         struct Change {
             #[diesel(sql_type = BigInt)]
@@ -739,7 +762,7 @@ impl BlocksCompressor {
             .load::<Change>(conn)
             .await?;
             if changes.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
 
             // Reading the blocks after the log makes sure that we see all the
@@ -760,12 +783,12 @@ impl BlocksCompressor {
                 .bind::<Array<Bytea>, _>(&hashes)
                 .execute(conn)
                 .await?;
-            self.insert_compressed(conn, compression, rows).await?;
+            let written = self.insert_compressed(conn, compression, rows).await?;
             sql_query(format!("delete from {} where id = any($1)", self.log))
                 .bind::<Array<BigInt>, _>(ids)
                 .execute(conn)
                 .await?;
-            Ok(true)
+            Ok(Some(written))
         })
         .await
     }
@@ -786,7 +809,9 @@ impl BlocksCompressor {
         let step = Step::Swap(req.compression);
         loop {
             while self.count_changes(conn).await? > MAX_BATCH_SIZE {
-                self.apply_changes(conn, req.compression).await?;
+                if let Some(written) = self.apply_changes(conn, req.compression).await? {
+                    written.report_problems(reporter);
+                }
             }
             if self.run_step(conn, reporter, &step).await? {
                 return Ok(());
@@ -809,7 +834,7 @@ impl BlocksCompressor {
         if self.count_changes(conn).await? > MAX_CHANGES_FOR_SWAP {
             return Ok(false);
         }
-        while self.apply_changes(conn, compression).await? {}
+        while self.apply_changes(conn, compression).await?.is_some() {}
         conn.batch_execute(&format!(
             "{drop_triggers}
              drop table {log}, {state};
