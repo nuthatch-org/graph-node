@@ -475,7 +475,8 @@ impl BlocksCompressor {
               end if;
               for rec in select attname, attstattarget
                            from pg_attribute
-                          where attrelid = src and attnum > 0 and attstattarget >= 0 loop
+                          where attrelid = src and attnum > 0 and not attisdropped
+                            and attstattarget >= 0 loop
                 execute format('alter table {new} alter column %I set statistics %s',
                                rec.attname, rec.attstattarget);
               end loop;
