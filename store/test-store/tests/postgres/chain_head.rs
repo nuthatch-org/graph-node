@@ -1303,7 +1303,7 @@ fn abort_compressing_blocks() {
 }
 
 #[test]
-fn refuse_to_compress_blocks_used_by_view() {
+fn refuse_to_compress_blocks_if_something_would_be_lost() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
         let Some(nsp) = private_namespace(&store).await else {
@@ -1324,6 +1324,36 @@ fn refuse_to_compress_blocks_used_by_view() {
             CompressBlocksStatus::NotStarted,
             store.compress_blocks_status().await.unwrap()
         );
+
+        // Something that changes while we compress blocks must not get lost
+        compress_blocks(&store, false).await.unwrap();
+        for (change, undo, problem) in [
+            (
+                "create view {nsp}.blocks_view as select hash from {nsp}.blocks",
+                "drop view {nsp}.blocks_view",
+                "blocks_view",
+            ),
+            (
+                "grant select on {nsp}.blocks to public",
+                "revoke select on {nsp}.blocks from public",
+                "privileges",
+            ),
+            (
+                "alter table {nsp}.blocks add column extra int",
+                "alter table {nsp}.blocks drop column extra",
+                "the column extra",
+            ),
+        ] {
+            execute(&store, change.replace("{nsp}", &nsp)).await;
+            let res = compress_blocks(&store, true).await;
+            execute(&store, undo.replace("{nsp}", &nsp)).await;
+
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains(problem), "unexpected error: {msg}");
+        }
+        compress_blocks(&store, true).await.unwrap();
+        assert!(raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        undo_compress_blocks(&store).await;
     })
 }
 

@@ -378,7 +378,10 @@ impl BlocksCompressor {
                 let ddl = self.setup(conn).await?;
                 self.execute(conn, reporter, ddl).await?;
             }
-            CompressBlocksStatus::Running(_) => reporter.message("continuing an earlier run"),
+            CompressBlocksStatus::Running(_) => {
+                self.check_new(conn).await?;
+                reporter.message("continuing an earlier run");
+            }
             CompressBlocksStatus::Finished => {
                 return Err(anyhow!(
                     "{} was already compressed; drop {} before compressing it again",
@@ -441,12 +444,6 @@ impl BlocksCompressor {
 
     /// Check that replacing the table does not break anything
     async fn check(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
-        #[derive(QueryableByName)]
-        struct Problem {
-            #[diesel(sql_type = Text)]
-            problem: String,
-        }
-
         let query = format!(
             "with t as (select * from pg_class where oid = '{blocks}'::regclass)
              select 'it is not a regular table' as problem
@@ -459,7 +456,9 @@ impl BlocksCompressor {
              select 'it has a replica identity' from t where relreplident <> 'd'
              union all
              select 'it has the trigger ' || tgname
-               from pg_trigger, t where tgrelid = t.oid and not tgisinternal
+               from pg_trigger, t
+              where tgrelid = t.oid and not tgisinternal
+                and tgname not in ('log_block_change', 'reject_truncate')
              union all
              select 'it has the rule ' || rulename
                from pg_rewrite, t where ev_class = t.oid
@@ -494,6 +493,46 @@ impl BlocksCompressor {
             blocks = self.blocks,
             nsp = self.nsp
         );
+        self.fail_on_problems(conn, query).await
+    }
+
+    /// Check that the new table can still replace the one with the blocks
+    async fn check_new(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        self.check(conn).await?;
+        let query = format!(
+            "with t as (select * from pg_class
+                         where oid in ('{blocks}'::regclass, '{new}'::regclass)),
+                  props as (
+                    select oid, 'its owner' as name, relowner::text as value from t
+                    union
+                    select t.oid, 'the column ' || attname,
+                           format_type(atttypid, atttypmod) || ' ' || attnotnull
+                      from t, pg_attribute
+                     where attrelid = t.oid and attnum > 0 and not attisdropped
+                    union
+                    select t.oid, 'the privileges of ' || a.grantee::regrole,
+                           a.privilege_type || ' ' || a.is_grantable
+                      from t, aclexplode(t.relacl) a
+                     where a.grantee <> t.relowner)
+             select distinct name || ' changed' as problem
+               from props group by name, value having count(*) <> 2",
+            blocks = self.blocks,
+            new = self.new
+        );
+        self.fail_on_problems(conn, query).await
+    }
+
+    async fn fail_on_problems(
+        &self,
+        conn: &mut AsyncPgConnection,
+        query: String,
+    ) -> Result<(), StoreError> {
+        #[derive(QueryableByName)]
+        struct Problem {
+            #[diesel(sql_type = Text)]
+            problem: String,
+        }
+
         let problems: Vec<_> = sql_query(query)
             .load::<Problem>(conn)
             .await?
@@ -572,6 +611,13 @@ impl BlocksCompressor {
                             and attstattarget >= 0 loop
                 execute format('alter table {new} alter column %I set statistics %s',
                                rec.attname, rec.attstattarget);
+              end loop;
+              for rec in select distinct case when a.grantee = 0 then 'public'
+                                              else quote_ident(pg_get_userbyid(a.grantee)) end
+                                           as grantee
+                           from pg_class c, aclexplode(c.relacl) a
+                          where c.oid = '{new}'::regclass and a.grantee <> c.relowner loop
+                execute format('revoke all on {new} from %s', rec.grantee);
               end loop;
               for rec in select a.privilege_type, a.is_grantable,
                                 case when a.grantee = 0 then 'public'
@@ -919,6 +965,7 @@ impl BlocksCompressor {
             self.blocks
         ))
         .await?;
+        self.check_new(conn).await?;
         let changes = self.count_changes(conn, MAX_CHANGES_FOR_SWAP + 1).await?;
         if changes > MAX_CHANGES_FOR_SWAP {
             return Ok(Outcome::TooManyChanges);
