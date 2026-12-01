@@ -260,8 +260,9 @@ mod data {
         const NAME: &'static str = "data_zstd";
 
         /// While we wait for the lock to add the column, all other queries on
-        /// the table have to wait, too
-        const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+        /// the table have to wait, too. This must be longer than the default
+        /// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
+        const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
         /// Wait this long before trying again to add the column
         const RETRY_INTERVAL: Duration = Duration::from_secs(60);
