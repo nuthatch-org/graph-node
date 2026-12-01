@@ -368,6 +368,10 @@ impl BlocksCompressor {
              union all
              select 'it uses row level security' from t where relrowsecurity
              union all
+             select 'it is unlogged' from t where relpersistence <> 'p'
+             union all
+             select 'it has a replica identity' from t where relreplident <> 'd'
+             union all
              select 'it has the trigger ' || tgname
                from pg_trigger, t where tgrelid = t.oid and not tgisinternal
              union all
