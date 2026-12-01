@@ -466,12 +466,15 @@ impl BlocksCompressor {
              union all
              select 'it is used by ' || r.ev_class::regclass
                from pg_depend d, pg_rewrite r, t
-              where d.refobjid = t.oid and d.classid = 'pg_rewrite'::regclass
+              where d.refclassid = 'pg_class'::regclass and d.refobjid = t.oid
+                and d.classid = 'pg_rewrite'::regclass
                 and r.oid = d.objid and r.ev_class <> t.oid
              union all
-             select 'it has the foreign key ' || conname
-               from pg_constraint, t
-              where contype = 'f' and (conrelid = t.oid or confrelid = t.oid)
+             select distinct 'it has the foreign key ' || conname
+               from pg_depend d, pg_constraint c, t
+              where d.refclassid = 'pg_class'::regclass and d.refobjid = t.oid
+                and d.classid = 'pg_constraint'::regclass
+                and c.oid = d.objid and c.contype = 'f'
              union all
              select 'it has the additional index ' || c.relname
                from pg_index i, pg_class c, t
@@ -950,6 +953,8 @@ impl BlocksCompressor {
     ) -> Result<(), StoreError> {
         let mut attempts = 0;
         loop {
+            // Finding problems now avoids locking the table for nothing
+            self.check_new(conn).await?;
             self.catch_up(conn, req, reporter).await?;
             let outcome = self.try_step(conn, &Step::Swap).await?;
             attempts += 1;
@@ -967,11 +972,11 @@ impl BlocksCompressor {
             self.blocks
         ))
         .await?;
-        self.check_new(conn).await?;
         let changes = self.count_changes(conn, MAX_CHANGES_FOR_SWAP + 1).await?;
         if changes > MAX_CHANGES_FOR_SWAP {
             return Ok(Outcome::TooManyChanges);
         }
+        self.check_new(conn).await?;
 
         // Compressing blocks would take too long here. Postgres thinks that arrays
         // are small and will use an index, no matter what it knows about the log
