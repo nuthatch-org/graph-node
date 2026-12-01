@@ -28,8 +28,8 @@ use graph_node::{
     MetricsContext, manager::deployment::DeploymentSearch, store_builder::StoreBuilder,
 };
 use graph_store_postgres::{
-    BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD, PoolCoordinator,
-    Shard, Store, SubgraphStore, SubscriptionManager,
+    BlockCompression, BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD,
+    PoolCoordinator, Shard, Store, SubgraphStore, SubscriptionManager,
 };
 use itertools::Itertools;
 use lazy_static::lazy_static;
@@ -555,6 +555,18 @@ pub enum ChainCommand {
         force: bool,
     },
 
+    /// Compress blocks that are already in the block cache
+    ///
+    /// This can be run while the chain is in use. All nodes must be able to
+    /// read compressed blocks
+    CompressBlocks {
+        /// Chain name (must be an existing chain, see 'chain list')
+        #[clap(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        chain_name: String,
+        #[clap(subcommand)]
+        method: CompressBlocksCommand,
+    },
+
     /// Update the genesis block hash for a chain
     UpdateGenesis {
         #[clap(long, short)]
@@ -595,6 +607,32 @@ pub enum ChainCommand {
         name: String,
         /// The block number to ingest
         number: BlockNumber,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CompressBlocksCommand {
+    /// Compress the blocks, or continue a run that did not finish
+    Run {
+        /// How to compress the blocks, see 'block_compression' in config.md
+        #[clap(long, default_value = "zstd:1")]
+        compression: BlockCompression,
+        /// How many MB of compressed blocks to write per second at most
+        #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
+        max_rate: u64,
+        /// Compress the blocks but do not start using them yet
+        #[clap(long)]
+        no_swap: bool,
+    },
+    /// Show how far compressing the blocks has gotten
+    Status,
+    /// Remove everything from a run that did not finish
+    Abort,
+    /// Delete the uncompressed blocks that compressed blocks replaced
+    DropOld {
+        /// Skips confirmation prompt
+        #[clap(long, short)]
+        force: bool,
     },
 }
 
@@ -1537,6 +1575,21 @@ async fn main() -> anyhow::Result<()> {
                             )
                             .await
                         }
+                    }
+                }
+                CompressBlocks { chain_name, method } => {
+                    use CompressBlocksCommand::*;
+                    use commands::compress_blocks::{abort, drop_old, run, status};
+                    let chain_store = ctx.chain_store(&chain_name).await?;
+                    match method {
+                        Run {
+                            compression,
+                            max_rate,
+                            no_swap,
+                        } => run(chain_store, compression, max_rate, !no_swap).await,
+                        Status => status(chain_store).await,
+                        Abort => abort(chain_store).await,
+                        DropOld { force } => drop_old(chain_store, force).await,
                     }
                 }
                 Truncate { chain_name, force } => {

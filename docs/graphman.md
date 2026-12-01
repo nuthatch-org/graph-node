@@ -7,6 +7,7 @@
 - [Unused Remove](#unused-remove)
 - [Drop](#drop)
 - [Chain Check Blocks](#check-blocks)
+- [Chain Compress Blocks](#chain-compress-blocks)
 - [Chain Call Cache Remove](#chain-call-cache-remove)
 
 <a id="info"></a>
@@ -363,6 +364,61 @@ Inspect a block range, deleting any duplicated blocks:
 Inspect all blocks after block `13000000`:
 
     graphman --config config.toml chain check-blocks mainnet by-range --from 13000000
+
+<a id="chain-compress-blocks"></a>
+# ⌘ Chain Compress Blocks
+
+### SYNOPSIS
+
+    Compress blocks that are already in the block cache
+
+    USAGE:
+        graphman --config <config> chain compress-blocks <chain-name> <SUBCOMMAND>
+
+    ARGS:
+        <chain-name>    Chain name (must be an existing chain, see 'chain list')
+
+    SUBCOMMANDS:
+        run         Compress the blocks, or continue a run that did not finish
+        status      Show how far compressing the blocks has gotten
+        abort       Remove everything from a run that did not finish
+        drop-old    Delete the uncompressed blocks that compressed blocks replaced
+
+### DESCRIPTION
+
+The `block_compression` setting (see [config.md](config.md)) only affects blocks that are written after it has
+been set. The `compress-blocks` command compresses the blocks that are already in the block cache. It can be run
+while the chain is in use. Before running it, make sure that all nodes run a version of `graph-node` that can
+read compressed blocks.
+
+The command copies the blocks to a new table, and replaces the `blocks` table with it when all blocks have been
+copied. It therefore needs enough disk space for the compressed blocks in addition to the existing ones. Space is
+only freed by `drop-old`, which deletes the table that was replaced. Blocks that are added, changed, or deleted
+during that time end up in the new table, too. The block cache can not be truncated during that time.
+
+Copying can take a long time. It can be interrupted at any point; running the command again continues where it
+left off. An interrupted run still keeps track of changes to blocks, and should either be continued or removed
+with `abort`.
+
+To limit the load on the database, only one batch of blocks is copied at a time, copying pauses when replicas
+fall behind, and `--max-rate` limits how much gets written. Starting a run and replacing the table both require
+locking the `blocks` table for a moment.
+
+### OPTIONS
+
+The `run` command has these options:
+
+- `--compression`: how to compress blocks, see `block_compression`. The default is `zstd:1`
+- `--max-rate`: how many MB of compressed blocks to write per second at most. The default is 20
+- `--no-swap`: compress the blocks, but do not replace the `blocks` table. Run the command again without this
+  option to do that
+
+### EXAMPLES
+
+Compress all blocks for mainnet, and then delete the uncompressed ones:
+
+    graphman --config config.toml chain compress-blocks mainnet run
+    graphman --config config.toml chain compress-blocks mainnet drop-old
 
 <a id="chain-call-cache-remove"></a>
 # ⌘ Chain Call Cache Remove
