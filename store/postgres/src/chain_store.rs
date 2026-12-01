@@ -320,7 +320,11 @@ mod data {
             let exists =
                 catalog::table_has_column(conn, namespace, BlocksTable::TABLE_NAME, Self::NAME)
                     .await?;
-            *self.exists.write() = Some(exists);
+            // Nothing removes the column; another task must have found or added
+            // it after our query if that did not see it
+            let mut known = self.exists.write();
+            let exists = exists || *known == Some(true);
+            *known = Some(exists);
             Ok(exists)
         }
     }
@@ -868,7 +872,11 @@ mod data {
                             .await?;
                     }
                 }
-                Storage::Private(Schema { blocks, .. }) if blocks.has_zstd(conn).await? => {
+                // Never drop compressed data, even if we now think that the
+                // column for it does not exist
+                Storage::Private(Schema { blocks, .. })
+                    if data_zstd.is_some() || blocks.has_zstd(conn).await? =>
+                {
                     let on_conflict = if overwrite {
                         "do update set number = $2, parent_hash = $3, data = $4, data_zstd = $5"
                     } else {
