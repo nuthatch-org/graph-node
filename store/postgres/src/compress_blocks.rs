@@ -377,6 +377,7 @@ impl BlocksCompressor {
                 self.check(conn).await?;
                 let ddl = self.setup(conn).await?;
                 self.execute(conn, reporter, ddl).await?;
+                self.check_new(conn).await?;
             }
             CompressBlocksStatus::Running(_) => {
                 self.check_new(conn).await?;
@@ -511,9 +512,10 @@ impl BlocksCompressor {
                      where attrelid = t.oid and attnum > 0 and not attisdropped
                     union
                     select t.oid, 'the privileges of ' || a.grantee::regrole,
-                           a.privilege_type || ' ' || a.is_grantable
+                           a.privilege_type || ' ' || bool_or(a.is_grantable)
                       from t, aclexplode(t.relacl) a
-                     where a.grantee <> t.relowner)
+                     where a.grantee <> t.relowner
+                     group by t.oid, a.grantee, a.privilege_type)
              select distinct name || ' changed' as problem
                from props group by name, value having count(*) <> 2",
             blocks = self.blocks,
@@ -612,6 +614,11 @@ impl BlocksCompressor {
                 execute format('alter table {new} alter column %I set statistics %s',
                                rec.attname, rec.attstattarget);
               end loop;
+              for rec in select pg_get_userbyid(relowner) as owner
+                           from pg_class
+                          where oid = src and pg_get_userbyid(relowner) <> current_user loop
+                execute format('alter table {new} owner to %I', rec.owner);
+              end loop;
               for rec in select distinct case when a.grantee = 0 then 'public'
                                               else quote_ident(pg_get_userbyid(a.grantee)) end
                                            as grantee
@@ -626,11 +633,6 @@ impl BlocksCompressor {
                           where c.oid = src and a.grantee <> c.relowner loop
                 execute format('grant %s on {new} to %s %s', rec.privilege_type, rec.grantee,
                                case when rec.is_grantable then 'with grant option' else '' end);
-              end loop;
-              for rec in select pg_get_userbyid(relowner) as owner
-                           from pg_class
-                          where oid = src and pg_get_userbyid(relowner) <> current_user loop
-                execute format('alter table {new} owner to %I', rec.owner);
               end loop;
             end $$;
 
