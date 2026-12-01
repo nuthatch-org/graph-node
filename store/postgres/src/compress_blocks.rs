@@ -64,6 +64,8 @@ pub enum CompressBlocksStatus {
 pub trait CompressBlocksReporter: Send {
     fn message(&mut self, msg: &str);
     fn copied(&mut self, progress: &CompressBlocksProgress);
+    /// We applied this many changes that happened after we started
+    fn applied(&mut self, changes: usize);
 }
 
 #[derive(QueryableByName)]
@@ -138,6 +140,35 @@ async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i6
 
 fn is_lock_timeout(e: &StoreError) -> bool {
     e.to_string().contains("lock timeout")
+}
+
+/// How much to do at once, and how long to pause after that
+struct Pace {
+    batch_size: AdaptiveBatchSize,
+    max_bytes_per_second: u64,
+}
+
+impl Pace {
+    fn new(req: &CompressBlocksRequest) -> Self {
+        let mut batch_size = AdaptiveBatchSize::with_size(INITIAL_BATCH_SIZE);
+        batch_size.target = BATCH_DURATION;
+        Pace {
+            batch_size,
+            max_bytes_per_second: req.max_bytes_per_second.max(1),
+        }
+    }
+
+    fn batch_size(&self) -> i64 {
+        self.batch_size.size
+    }
+
+    /// How long to pause after a batch that wrote `bytes` and took `elapsed`
+    fn adapt(&mut self, elapsed: Duration, bytes: u64) -> Duration {
+        self.batch_size.adapt(elapsed);
+        self.batch_size.size = self.batch_size.size.clamp(1, MAX_BATCH_SIZE);
+        Duration::from_secs_f64(bytes as f64 / self.max_bytes_per_second as f64)
+            .saturating_sub(elapsed)
+    }
 }
 
 /// What we wrote for a batch of blocks
@@ -603,8 +634,7 @@ impl BlocksCompressor {
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
         let mut progress = self.load_state(conn).await?;
-        let mut batch_size = AdaptiveBatchSize::with_size(INITIAL_BATCH_SIZE);
-        batch_size.target = BATCH_DURATION;
+        let mut pace = Pace::new(req);
 
         while progress.next_block <= progress.last_block {
             self.wait_for_replicas(conn, reporter).await?;
@@ -621,7 +651,7 @@ impl BlocksCompressor {
             let Some(first) = first.filter(|first| *first <= progress.last_block) else {
                 break;
             };
-            let last = (first + batch_size.size - 1).min(progress.last_block);
+            let last = (first + pace.batch_size() - 1).min(progress.last_block);
 
             let start = Instant::now();
             let written = conn
@@ -648,13 +678,7 @@ impl BlocksCompressor {
             progress.bytes += written.bytes;
             reporter.copied(&progress);
 
-            batch_size.adapt(elapsed);
-            batch_size.size = batch_size.size.clamp(1, MAX_BATCH_SIZE);
-
-            let min_duration = Duration::from_secs_f64(
-                written.bytes as f64 / req.max_bytes_per_second.max(1) as f64,
-            );
-            tokio::time::sleep(min_duration.saturating_sub(elapsed)).await;
+            tokio::time::sleep(pace.adapt(elapsed, written.bytes)).await;
         }
 
         // The last blocks might have been deleted while we were copying
@@ -739,13 +763,14 @@ impl BlocksCompressor {
         })
     }
 
-    /// Apply some of the logged changes to the new table. Return `None` if there
-    /// were none. Must not run before all blocks have been copied
+    /// Apply the first `limit` logged changes to the new table and return how many
+    /// there were. Must not run before all blocks have been copied
     async fn apply_changes(
         &self,
         conn: &mut AsyncPgConnection,
         compression: BlockCompression,
-    ) -> Result<Option<Written>, StoreError> {
+        limit: i64,
+    ) -> Result<(usize, Written), StoreError> {
         #[derive(QueryableByName)]
         struct Change {
             #[diesel(sql_type = BigInt)]
@@ -756,14 +781,12 @@ impl BlocksCompressor {
 
         conn.transaction::<_, StoreError, _>(async |conn| {
             let changes = sql_query(format!(
-                "select id, hash from {} order by id limit {MAX_BATCH_SIZE}",
+                "select id, hash from {} order by id limit {limit}",
                 self.log
             ))
             .load::<Change>(conn)
             .await?;
-            if changes.is_empty() {
-                return Ok(None);
-            }
+            let count = changes.len();
 
             // Reading the blocks after the log makes sure that we see all the
             // changes we are about to remove from the log
@@ -788,15 +811,51 @@ impl BlocksCompressor {
                 .bind::<Array<BigInt>, _>(ids)
                 .execute(conn)
                 .await?;
-            Ok(Some(written))
+            Ok((count, written))
         })
         .await
     }
 
-    /// How many changes still need to be applied
-    async fn count_changes(&self, conn: &mut AsyncPgConnection) -> Result<i64, StoreError> {
-        let query = format!("select count(*) as number from {}", self.log);
+    /// How many changes still need to be applied, up to `limit`
+    async fn count_changes(
+        &self,
+        conn: &mut AsyncPgConnection,
+        limit: i64,
+    ) -> Result<i64, StoreError> {
+        let query = format!(
+            "select count(*) as number from (select 1 from {} limit {limit}) changes",
+            self.log
+        );
         Ok(number(conn, query).await?.unwrap_or(0))
+    }
+
+    /// Apply the changes that have been logged so far
+    async fn catch_up(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let mut pace = Pace::new(req);
+        let mut applied = 0;
+        loop {
+            self.wait_for_replicas(conn, reporter).await?;
+
+            let start = Instant::now();
+            let limit = pace.batch_size();
+            let (count, written) = self.apply_changes(conn, req.compression, limit).await?;
+            let elapsed = start.elapsed();
+
+            written.report_problems(reporter);
+            if count > 0 {
+                applied += count;
+                reporter.applied(applied);
+            }
+            if (count as i64) < limit {
+                return Ok(());
+            }
+            tokio::time::sleep(pace.adapt(elapsed, written.bytes)).await;
+        }
     }
 
     /// Apply the remaining changes and replace the blocks table with the new one
@@ -808,11 +867,7 @@ impl BlocksCompressor {
     ) -> Result<(), StoreError> {
         let step = Step::Swap(req.compression);
         loop {
-            while self.count_changes(conn).await? > MAX_BATCH_SIZE {
-                if let Some(written) = self.apply_changes(conn, req.compression).await? {
-                    written.report_problems(reporter);
-                }
-            }
+            self.catch_up(conn, req, reporter).await?;
             if self.run_step(conn, reporter, &step).await? {
                 return Ok(());
             }
@@ -831,10 +886,16 @@ impl BlocksCompressor {
             self.blocks
         ))
         .await?;
-        if self.count_changes(conn).await? > MAX_CHANGES_FOR_SWAP {
+        let changes = self.count_changes(conn, MAX_CHANGES_FOR_SWAP + 1).await?;
+        if changes > MAX_CHANGES_FOR_SWAP {
             return Ok(false);
         }
-        while self.apply_changes(conn, compression).await?.is_some() {}
+        while self
+            .apply_changes(conn, compression, MAX_BATCH_SIZE)
+            .await?
+            .0
+            > 0
+        {}
         conn.batch_execute(&format!(
             "{drop_triggers}
              drop table {log}, {state};

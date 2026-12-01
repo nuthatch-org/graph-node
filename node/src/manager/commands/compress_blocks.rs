@@ -26,6 +26,17 @@ impl Reporter {
             last_report: None,
         }
     }
+
+    /// Return `true` if enough time has passed since we last printed progress
+    fn is_due(&mut self) -> bool {
+        let due = self
+            .last_report
+            .is_none_or(|last| last.elapsed() >= REPORT_INTERVAL);
+        if due {
+            self.last_report = Some(Instant::now());
+        }
+        due
+    }
 }
 
 impl CompressBlocksReporter for Reporter {
@@ -35,13 +46,9 @@ impl CompressBlocksReporter for Reporter {
 
     fn copied(&mut self, progress: &CompressBlocksProgress) {
         let done = progress.next_block > progress.last_block;
-        let recent = self
-            .last_report
-            .is_some_and(|last| last.elapsed() < REPORT_INTERVAL);
-        if recent && !done {
+        if !self.is_due() && !done {
             return;
         }
-        self.last_report = Some(Instant::now());
         let secs = self.start.elapsed().as_secs_f64().max(1.0);
         println!(
             "copied blocks up to {} of {}; {} blocks with {} MB so far, {:.0} blocks/s",
@@ -51,6 +58,12 @@ impl CompressBlocksReporter for Reporter {
             progress.bytes / MB,
             progress.blocks as f64 / secs
         );
+    }
+
+    fn applied(&mut self, changes: usize) {
+        if self.is_due() {
+            println!("applied {changes} changes to blocks that happened while copying");
+        }
     }
 }
 

@@ -696,6 +696,7 @@ struct NoReporter;
 impl CompressBlocksReporter for NoReporter {
     fn message(&mut self, _: &str) {}
     fn copied(&mut self, _: &CompressBlocksProgress) {}
+    fn applied(&mut self, _: usize) {}
 }
 
 async fn compress_blocks(store: &DieselChainStore, swap: bool) -> Result<(), StoreError> {
