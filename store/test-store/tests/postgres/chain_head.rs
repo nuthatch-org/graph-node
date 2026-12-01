@@ -869,16 +869,20 @@ fn read_compressed_block_from_new_column() {
                 .await
                 .unwrap()
         };
-        assert_eq!(
-            Some(BLOCK_TWO.hash.clone()),
-            read_block(&store, &BLOCK_TWO).await
-        );
+        let block = read_block(&store, &BLOCK_TWO).await;
 
+        // Restore the table before checking anything so that a failure here
+        // does not make other tests fail
         execute(
             &store,
-            format!("alter table {nsp}.blocks add column data_zstd bytea"),
+            format!(
+                "alter table {nsp}.blocks add column data_zstd bytea, \
+                   alter column data_zstd set storage external"
+            ),
         )
         .await;
+        assert_eq!(Some(BLOCK_TWO.hash.clone()), block);
+
         let block = &*BLOCK_THREE_TIMESTAMP;
         insert_compressed_block(&store, &nsp, block, zstd(block)).await;
         assert_eq!(Some(block.hash.clone()), read_block(&store, block).await);
