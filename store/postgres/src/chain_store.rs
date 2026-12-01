@@ -252,6 +252,8 @@ mod data {
     #[derive(Clone, Debug, Default)]
     struct ZstdColumn {
         exists: Arc<RwLock<Option<bool>>>,
+        /// When we last looked for the column because we want to use it
+        last_check: Arc<RwLock<Option<Instant>>>,
         /// When we last tried to add the column and how long to wait after that
         last_attempt: Arc<RwLock<Option<(Instant, Duration)>>>,
     }
@@ -264,10 +266,25 @@ mod data {
         /// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
         const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
+        /// Wait this long before checking again whether somebody else added the
+        /// column
+        const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
         /// Wait this long before trying again to add the column, and twice as
         /// long after each attempt up to the maximum
         const MIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
         const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+        /// Return `true` if enough time has passed since the last check for the
+        /// column, and note that another check is being made
+        fn start_check(&self) -> bool {
+            let mut last_check = self.last_check.write();
+            let start = last_check.is_none_or(|last| last.elapsed() >= Self::CHECK_INTERVAL);
+            if start {
+                *last_check = Some(Instant::now());
+            }
+            start
+        }
 
         /// Return `true` if enough time has passed since the last attempt to add
         /// the column, and note that another attempt is being made
@@ -925,11 +942,14 @@ mod data {
             if blocks.has_zstd(conn).await? {
                 return Ok(true);
             }
-            if !column.start_attempt() {
+            if !column.start_check() {
                 return Ok(false);
             }
             if column.check(conn, &blocks.namespace).await? {
                 return Ok(true);
+            }
+            if !column.start_attempt() {
+                return Ok(false);
             }
             let res = conn
                 .transaction::<_, StoreError, _>(async |conn| {
@@ -3091,7 +3111,8 @@ impl ChainStore {
         Arc::new(Self::new(
             self.logger.clone(),
             self.chain.clone(),
-            self.storage.clone(),
+            // Do not share what we know about the column for compressed blocks
+            data::Storage::new(self.storage.to_string()).expect("the namespace is valid"),
             self.chain_head_update_sender.clone(),
             self.pool.clone(),
             ENV_VARS.store.recent_blocks_cache_capacity,
