@@ -403,28 +403,29 @@ mod data {
                 && self.zstd_column.check(conn, &self.namespace).await?)
         }
 
-        /// Return the JSON for a block if the block is compressed
-        async fn compressed_data(
+        /// Return the number and data of a block if the block is compressed
+        async fn compressed_block(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             hash: &B256,
-        ) -> Result<Option<json::Value>, StoreError> {
-            if !self.has_zstd(conn).await? {
-                return Ok(None);
+        ) -> Result<Option<(i64, BlockData)>, StoreError> {
+            loop {
+                let has_zstd = self.has_zstd(conn).await?;
+                // Avoid reading the potentially large `data` of uncompressed
+                // blocks; placeholders are small
+                let row = self
+                    .table()
+                    .select((self.number(), (self.data(), self.data_zstd(has_zstd))))
+                    .filter(self.hash().eq(hash.as_slice()))
+                    .filter(sql::<Bool>("pg_column_size(data) < 1024"))
+                    .first::<(i64, BlockData)>(conn)
+                    .await
+                    .optional()?;
+                let data = row.iter().map(|(_, (data, _))| data);
+                if !self.missed_zstd(conn, has_zstd, data).await? {
+                    return Ok(row.filter(|(_, (data, _))| zstd::is_placeholder(data)));
+                }
             }
-            // Avoid reading the potentially large `data` of uncompressed blocks
-            let row = self
-                .table()
-                .select((self.number(), (self.data(), self.data_zstd(true))))
-                .filter(self.hash().eq(hash.as_slice()))
-                .filter(sql::<Bool>("data_zstd is not null"))
-                .first::<(i64, BlockData)>(conn)
-                .await
-                .optional()?;
-            Ok(row
-                .filter(|(_, (data, _))| zstd::is_placeholder(data))
-                .and_then(|(number, data)| block_data(logger, number, hash.as_slice(), data)))
         }
     }
 
@@ -2401,6 +2402,22 @@ mod data {
             }
         }
 
+        /// Return `true` if a block is compressed but can not be uncompressed
+        pub(super) async fn is_damaged_block(
+            &self,
+            logger: &Logger,
+            conn: &mut AsyncPgConnection,
+            hash: &B256,
+        ) -> Result<bool, StoreError> {
+            let Storage::Private(Schema { blocks, .. }) = self else {
+                return Ok(false);
+            };
+            let block = blocks.compressed_block(conn, hash).await?;
+            Ok(block.is_some_and(|(number, data)| {
+                block_data(logger, number, hash.as_slice(), data).is_none()
+            }))
+        }
+
         /// Queries the database for all the transaction receipts in a given block.
         pub(crate) async fn find_transaction_receipts_in_block(
             &self,
@@ -2409,7 +2426,8 @@ mod data {
             block_hash: B256,
         ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
             if let Storage::Private(Schema { blocks, .. }) = self
-                && let Some(data) = blocks.compressed_data(logger, conn, &block_hash).await?
+                && let Some((number, data)) = blocks.compressed_block(conn, &block_hash).await?
+                && let Some(data) = block_data(logger, number, block_hash.as_slice(), data)
             {
                 return RawTransactionReceipt::from_block(&data)?
                     .into_iter()
@@ -3030,6 +3048,14 @@ impl ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         self.storage
             .delete_blocks_by_hash(&mut conn, &self.chain, block_hashes)
+            .await
+    }
+
+    /// Return `true` if a block is in the cache but its data is damaged
+    pub async fn is_damaged_block(&self, hash: &B256) -> Result<bool, StoreError> {
+        let mut conn = self.pool.get_permitted().await?;
+        self.storage
+            .is_damaged_block(&self.logger, &mut conn, hash)
             .await
     }
 

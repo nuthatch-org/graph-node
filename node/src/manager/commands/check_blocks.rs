@@ -117,7 +117,7 @@ async fn run(
         match steps::fetch_single_cached_block(*block_hash, chain_store.cheap_clone()).await? {
             Some(cached_block) => cached_block,
             None => {
-                eprintln!("block {block_hash} is in the store but can not be read");
+                eprintln!("block {block_hash} in the store is damaged");
                 return steps::delete_block(block_hash, &chain_store).await;
             }
         };
@@ -191,7 +191,7 @@ mod steps {
 
     /// Queries the [`ChainStore`] for a cached block given a block hash.
     ///
-    /// Returns `None` if the block can not be read. Errors on a non-unary result.
+    /// Returns `None` if the block is damaged. Errors on a non-unary result.
     pub(super) async fn fetch_single_cached_block(
         block_hash: B256,
         chain_store: Arc<ChainStore>,
@@ -201,13 +201,9 @@ mod steps {
             .blocks(vec![block_hash.into()])
             .await?;
         match blocks.len() {
-            0 if chain_store
-                .block_number(&block_hash.into())
-                .await?
-                .is_some() =>
-            {
-                Ok(None)
-            }
+            // Blocks that are not damaged can be missing, too, for example because
+            // they don't have a body or are too far from the chain head
+            0 if chain_store.is_damaged_block(&block_hash).await? => Ok(None),
             0 => bail!("Failed to locate block with hash {} in store", block_hash),
             1 => Ok(Some(blocks.pop().unwrap())),
             _ => bail!("Found multiple blocks with hash {} in store", block_hash),
