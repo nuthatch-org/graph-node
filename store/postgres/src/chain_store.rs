@@ -157,7 +157,7 @@ mod data {
         serde_json as json,
     };
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::convert::TryFrom;
     use std::fmt;
     use std::iter::FromIterator;
@@ -821,9 +821,21 @@ mod data {
                 },
             };
 
-            Ok(x.into_iter()
-                .filter_map(|row| json_block(logger, row))
-                .collect())
+            // Callers rely on seeing every block with a given number; if we can
+            // not read one of them, do not return any block with that number
+            let mut blocks = Vec::new();
+            let mut unreadable = HashSet::new();
+            for row in x {
+                let number = row.1 as BlockNumber;
+                match json_block(logger, row) {
+                    Some(block) => blocks.push(block),
+                    None => {
+                        unreadable.insert(number);
+                    }
+                }
+            }
+            blocks.retain(|block| !unreadable.contains(&block.ptr.number));
+            Ok(blocks)
         }
 
         pub(super) async fn blocks(

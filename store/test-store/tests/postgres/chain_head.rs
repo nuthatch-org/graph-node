@@ -798,6 +798,31 @@ fn read_damaged_compressed_block() {
 }
 
 #[test]
+fn damaged_compressed_block_hides_its_number() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let mut bytes = zstd(&BLOCK_THREE_TIMESTAMP);
+        bytes.pop();
+        insert_compressed_block(&store, &nsp, &BLOCK_THREE_TIMESTAMP, bytes).await;
+        insert_compressed_block(&store, &nsp, &BLOCK_THREE, zstd(&BLOCK_THREE)).await;
+
+        // The second lookup would find anything that the first one put into
+        // the recent blocks cache
+        for _ in 0..2 {
+            let ptrs = store
+                .cheap_clone()
+                .block_ptrs_by_numbers(vec![3])
+                .await
+                .unwrap();
+            assert!(!ptrs.contains_key(&3), "got {ptrs:?}");
+        }
+    })
+}
+
+#[test]
 fn ignore_outdated_compressed_data() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
