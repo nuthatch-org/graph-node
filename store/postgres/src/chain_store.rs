@@ -252,8 +252,8 @@ mod data {
     #[derive(Clone, Debug, Default)]
     struct ZstdColumn {
         exists: Arc<RwLock<Option<bool>>>,
-        /// When we last tried to add the column
-        last_attempt: Arc<RwLock<Option<Instant>>>,
+        /// When we last tried to add the column and how long to wait after that
+        last_attempt: Arc<RwLock<Option<(Instant, Duration)>>>,
     }
 
     impl ZstdColumn {
@@ -264,18 +264,22 @@ mod data {
         /// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
         const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-        /// Wait this long before trying again to add the column
-        const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+        /// Wait this long before trying again to add the column, and twice as
+        /// long after each attempt up to the maximum
+        const MIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+        const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
         /// Return `true` if enough time has passed since the last attempt to add
         /// the column, and note that another attempt is being made
         fn start_attempt(&self) -> bool {
             let mut last_attempt = self.last_attempt.write();
-            let start = last_attempt.is_none_or(|last| last.elapsed() >= Self::RETRY_INTERVAL);
-            if start {
-                *last_attempt = Some(Instant::now());
-            }
-            start
+            let wait = match *last_attempt {
+                Some((last, wait)) if last.elapsed() < wait => return false,
+                Some((_, wait)) => (2 * wait).min(Self::MAX_RETRY_INTERVAL),
+                None => Self::MIN_RETRY_INTERVAL,
+            };
+            *last_attempt = Some((Instant::now(), wait));
+            true
         }
 
         async fn exists(
