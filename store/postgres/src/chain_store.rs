@@ -380,35 +380,72 @@ mod data {
         }
     }
 
-    /// Return the values for `data` and `data_zstd` for a block. Log if the
-    /// block can not be compressed and leave it uncompressed
-    async fn encode_block(
-        logger: &Logger,
-        ptr: &BlockPtr,
-        compression: BlockCompression,
+    /// A block in the form in which we write it to the database
+    pub(super) struct EncodedBlock {
+        ptr: BlockPtr,
+        parent_hash: BlockHash,
         data: json::Value,
-    ) -> Result<(json::Value, Option<Vec<u8>>), StoreError> {
-        if compression == BlockCompression::None {
-            return Ok((data, None));
-        }
-        // High compression levels can take a long time for large blocks
-        let (data, encoded) = graph::spawn_blocking_allow_panic(move || {
-            let encoded = compression.encode(&data);
-            (data, encoded)
-        })
-        .await
-        .map_err(|e| internal_error!("failed to compress block {}: {}", ptr, e))?;
+        data_zstd: Option<Vec<u8>>,
+    }
 
-        match encoded {
-            Ok(Some((data, data_zstd))) => Ok((data, Some(data_zstd))),
-            Ok(None) => Ok((data, None)),
-            Err(e) => {
-                error!(logger, "Failed to compress block; storing it uncompressed";
-                       "block_number" => ptr.number,
-                       "block_hash" => ptr.hash_hex(),
-                       "error" => e.to_string());
-                Ok((data, None))
+    impl EncodedBlock {
+        /// Compress the block. Log if that is not possible and leave it
+        /// uncompressed
+        pub(super) async fn new(
+            logger: &Logger,
+            block: &dyn Block,
+            compression: BlockCompression,
+        ) -> Self {
+            // Hash indicating 'no parent'. It seems to be customary at
+            // least on EVM-compatible chains to fill the parent hash of the
+            // genesis block with this value
+            const NO_PARENT: &str =
+                "0000000000000000000000000000000000000000000000000000000000000000";
+
+            let ptr = block.ptr();
+            let parent_hash = block.parent_hash().unwrap_or_else(|| {
+                BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
+            });
+            let data = block.data().expect("Failed to serialize block");
+            let (data, data_zstd) = Self::compress(logger, &ptr, data, compression).await;
+            EncodedBlock {
+                ptr,
+                parent_hash,
+                data,
+                data_zstd,
             }
+        }
+
+        async fn compress(
+            logger: &Logger,
+            ptr: &BlockPtr,
+            data: json::Value,
+            compression: BlockCompression,
+        ) -> BlockData {
+            if compression == BlockCompression::None {
+                return (data, None);
+            }
+            let data = Arc::new(data);
+            // High compression levels can take a long time for large blocks
+            let encoded = graph::spawn_blocking_allow_panic({
+                let data = data.clone();
+                move || compression.encode(&data)
+            })
+            .await
+            .map_err(Error::from)
+            .and_then(|encoded| encoded);
+
+            match encoded {
+                Ok(Some((data, data_zstd))) => return (data, Some(data_zstd)),
+                Ok(None) => {}
+                Err(e) => {
+                    error!(logger, "Failed to compress block; storing it uncompressed";
+                           "block_number" => ptr.number,
+                           "block_hash" => ptr.hash_hex(),
+                           "error" => e.to_string());
+                }
+            }
+            (Arc::unwrap_or_clone(data), None)
         }
     }
 
@@ -771,25 +808,19 @@ mod data {
         /// possibly existing entry. If it is `false`, keep the old entry.
         pub(super) async fn upsert_block(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             chain: &str,
-            block: &dyn Block,
-            compression: BlockCompression,
+            block: EncodedBlock,
             overwrite: bool,
         ) -> Result<(), StoreError> {
-            // Hash indicating 'no parent'. It seems to be customary at
-            // least on EVM-compatible chains to fill the parent hash of the
-            // genesis block with this value
-            const NO_PARENT: &str =
-                "0000000000000000000000000000000000000000000000000000000000000000";
-
-            let number = block.number() as i64;
-            let data = block.data().expect("Failed to serialize block");
-            let hash = block.hash();
-            let parent_hash = block.parent_hash().unwrap_or_else(|| {
-                BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
-            });
+            let EncodedBlock {
+                ptr,
+                parent_hash,
+                data,
+                data_zstd,
+            } = block;
+            let number = ptr.number as i64;
+            let hash = ptr.hash;
 
             match self {
                 Storage::Shared => {
@@ -821,8 +852,6 @@ mod data {
                     }
                 }
                 Storage::Private(Schema { blocks, .. }) if blocks.has_zstd(conn).await? => {
-                    let (data, data_zstd) =
-                        encode_block(logger, &block.ptr(), compression, data).await?;
                     let on_conflict = if overwrite {
                         "do update set number = $2, parent_hash = $3, data = $4, data_zstd = $5"
                     } else {
@@ -871,25 +900,36 @@ mod data {
             Ok(())
         }
 
+        /// Return `true` if we already know that we can store compressed blocks
+        pub(super) fn can_compress(&self) -> bool {
+            match self {
+                Storage::Shared => false,
+                Storage::Private(Schema { blocks, .. }) => {
+                    *blocks.zstd_column.exists.read() == Some(true)
+                }
+            }
+        }
+
         /// Make it possible to store compressed blocks by adding the column for
-        /// them. If that does not work right now, blocks will be stored
-        /// uncompressed until a later attempt succeeds
+        /// them. Return `false` if that does not work right now and blocks need
+        /// to be stored uncompressed
         pub(super) async fn prepare_compression(
             &self,
             logger: &Logger,
             conn: &mut AsyncPgConnection,
-            compression: BlockCompression,
-        ) -> Result<(), StoreError> {
+        ) -> Result<bool, StoreError> {
             let Storage::Private(Schema { blocks, .. }) = self else {
-                return Ok(());
+                return Ok(false);
             };
             let column = &blocks.zstd_column;
-            if compression == BlockCompression::None
-                || blocks.has_zstd(conn).await?
-                || !column.start_attempt()
-                || column.check(conn, &blocks.namespace).await?
-            {
-                return Ok(());
+            if blocks.has_zstd(conn).await? {
+                return Ok(true);
+            }
+            if !column.start_attempt() {
+                return Ok(false);
+            }
+            if column.check(conn, &blocks.namespace).await? {
+                return Ok(true);
             }
             let res = conn
                 .transaction::<_, StoreError, _>(async |conn| {
@@ -909,13 +949,15 @@ mod data {
             match res {
                 Ok(()) => {
                     info!(logger, "Added column for compressed blocks"; "table" => &blocks.qname);
-                    column.check(conn, &blocks.namespace).await?;
+                    column.check(conn, &blocks.namespace).await
                 }
-                Err(e) => warn!(logger, "Failed to add column for compressed blocks; \
-                                         storing blocks uncompressed for now";
-                                "table" => &blocks.qname, "error" => e.to_string()),
+                Err(e) => {
+                    warn!(logger, "Failed to add column for compressed blocks; \
+                                   storing blocks uncompressed for now";
+                          "table" => &blocks.qname, "error" => e.to_string());
+                    Ok(false)
+                }
             }
-            Ok(())
         }
 
         pub(super) async fn block_ptrs_by_numbers(
@@ -2701,31 +2743,22 @@ impl ChainStore {
         }
     }
 
-    /// Get a connection for writing blocks
-    async fn block_writer(&self) -> Result<crate::pool::PermittedConnection, StoreError> {
-        let mut conn = self.pool.get_permitted().await?;
-        self.storage
-            .prepare_compression(&self.logger, &mut conn, self.block_compression)
-            .await?;
-        Ok(conn)
-    }
-
-    async fn write_block(
-        &self,
-        conn: &mut AsyncPgConnection,
-        block: &dyn Block,
-        overwrite: bool,
-    ) -> Result<(), StoreError> {
-        self.storage
-            .upsert_block(
-                &self.logger,
-                conn,
-                &self.chain,
-                block,
-                self.block_compression,
-                overwrite,
-            )
-            .await
+    /// Prepare `block` for writing to the database. Since that can take a while,
+    /// it should happen before getting a connection
+    async fn encode_block(&self, block: &dyn Block) -> Result<data::EncodedBlock, StoreError> {
+        let compress = self.block_compression != BlockCompression::None
+            && (self.storage.can_compress() || {
+                let mut conn = self.pool.get_permitted().await?;
+                self.storage
+                    .prepare_compression(&self.logger, &mut conn)
+                    .await?
+            });
+        let compression = if compress {
+            self.block_compression
+        } else {
+            BlockCompression::None
+        };
+        Ok(data::EncodedBlock::new(&self.logger, block, compression).await)
     }
 
     /// Return the block number below which blocks should be treated as
@@ -3176,13 +3209,16 @@ impl ChainHeadStore for ChainStore {
         let ptr = block.ptr();
         let hash = ptr.hash_hex();
         let number = ptr.number as i64; //block height
+        let block = self.encode_block(block.as_ref()).await?;
 
         //this will send an update via postgres, channel: chain_head_updates
         self.chain_head_update_sender.send(&hash, number).await?;
 
-        let mut conn = self.block_writer().await?;
+        let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
-            self.write_block(conn, block.as_ref(), true).await?;
+            self.storage
+                .upsert_block(conn, &self.chain, block, true)
+                .await?;
 
             update(n::table.filter(n::name.eq(&self.chain)))
                 .set((
@@ -3218,16 +3254,32 @@ impl ChainStoreTrait for ChainStore {
             self.recent_blocks_cache.insert_json_block(json_block);
         }
 
-        let mut conn = self.block_writer().await?;
-        conn.transaction(async |conn| self.write_block(conn, block.as_ref(), true).await)
-            .await
-            .map_err(Error::from)
+        let block = self.encode_block(block.as_ref()).await?;
+        let mut conn = self.pool.get_permitted().await?;
+        conn.transaction(async |conn| {
+            self.storage
+                .upsert_block(conn, &self.chain, block, true)
+                .await
+        })
+        .await
+        .map_err(Error::from)
     }
 
     async fn upsert_light_blocks(&self, blocks: &[&dyn Block]) -> Result<(), Error> {
-        let mut conn = self.block_writer().await?;
-        for block in blocks {
-            self.write_block(&mut conn, *block, false).await?;
+        // The number of blocks for which we hold the encoded form in memory
+        const BATCH_SIZE: usize = 10;
+
+        for blocks in blocks.chunks(BATCH_SIZE) {
+            let mut encoded = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                encoded.push(self.encode_block(*block).await?);
+            }
+            let mut conn = self.pool.get_permitted().await?;
+            for block in encoded {
+                self.storage
+                    .upsert_block(&mut conn, &self.chain, block, false)
+                    .await?;
+            }
         }
         Ok(())
     }
