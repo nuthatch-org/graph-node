@@ -402,6 +402,30 @@ mod data {
                 && data.any(zstd::is_placeholder)
                 && self.zstd_column.check(conn, &self.namespace).await?)
         }
+
+        /// Return the JSON for a block if the block is compressed
+        async fn compressed_data(
+            &self,
+            logger: &Logger,
+            conn: &mut AsyncPgConnection,
+            hash: &B256,
+        ) -> Result<Option<json::Value>, StoreError> {
+            if !self.has_zstd(conn).await? {
+                return Ok(None);
+            }
+            // Avoid reading the potentially large `data` of uncompressed blocks
+            let row = self
+                .table()
+                .select((self.number(), (self.data(), self.data_zstd(true))))
+                .filter(self.hash().eq(hash.as_slice()))
+                .filter(sql::<Bool>("data_zstd is not null"))
+                .first::<(i64, BlockData)>(conn)
+                .await
+                .optional()?;
+            Ok(row
+                .filter(|(_, (data, _))| zstd::is_placeholder(data))
+                .and_then(|(number, data)| block_data(logger, number, hash.as_slice(), data)))
+        }
     }
 
     /// A block in the form in which we write it to the database
@@ -2380,9 +2404,19 @@ mod data {
         /// Queries the database for all the transaction receipts in a given block.
         pub(crate) async fn find_transaction_receipts_in_block(
             &self,
+            logger: &Logger,
             conn: &mut AsyncPgConnection,
             block_hash: B256,
         ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
+            if let Storage::Private(Schema { blocks, .. }) = self
+                && let Some(data) = blocks.compressed_data(logger, conn, &block_hash).await?
+            {
+                return RawTransactionReceipt::from_block(&data)?
+                    .into_iter()
+                    .map(LightTransactionReceipt::try_from)
+                    .collect();
+            }
+
             let query = sql_query(format!(
                 "
 select
@@ -3852,7 +3886,7 @@ impl ChainStoreTrait for ChainStore {
     ) -> Result<Vec<LightTransactionReceipt>, StoreError> {
         let mut conn = self.pool.get_permitted().await?;
         self.storage
-            .find_transaction_receipts_in_block(&mut conn, *block_hash)
+            .find_transaction_receipts_in_block(&self.logger, &mut conn, *block_hash)
             .await
             .map_err(StoreError::from)
     }

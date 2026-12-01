@@ -1,6 +1,7 @@
 use diesel::sql_types::{Binary, Nullable};
 use diesel_derives::QueryableByName;
 use graph::prelude::transaction_receipt::LightTransactionReceipt;
+use graph::prelude::{hex, serde_json as json};
 use itertools::Itertools;
 use std::convert::TryFrom;
 
@@ -19,6 +20,52 @@ pub(crate) struct RawTransactionReceipt {
     gas_used: Option<Vec<u8>>,
     #[diesel(sql_type = Nullable<Binary>)]
     status: Option<Vec<u8>>,
+}
+
+impl RawTransactionReceipt {
+    /// Get the receipts from the JSON for a block. This must produce the same
+    /// receipts as the query that gets them from uncompressed blocks
+    pub(crate) fn from_block(block: &json::Value) -> Result<Vec<Self>, anyhow::Error> {
+        match block.get("transaction_receipts") {
+            None => Ok(Vec::new()),
+            Some(json::Value::Array(receipts)) => receipts.iter().map(Self::from_json).collect(),
+            Some(_) => anyhow::bail!("transaction receipts are not an array"),
+        }
+    }
+
+    fn from_json(receipt: &json::Value) -> Result<Self, anyhow::Error> {
+        let optional = |key: &str| match receipt.get(key) {
+            None | Some(json::Value::Null) => Ok(None),
+            Some(json::Value::String(text)) => hex_to_bytes(text).map(Some),
+            Some(value) => Err(anyhow::anyhow!("`{key}` is not a string: {value}")),
+        };
+        let required = |key: &str| {
+            optional(key)?
+                .ok_or_else(|| anyhow::anyhow!("transaction receipt does not have `{key}`"))
+        };
+        Ok(RawTransactionReceipt {
+            transaction_hash: required("transactionHash")?,
+            transaction_index: required("transactionIndex")?,
+            block_hash: optional("blockHash")?,
+            block_number: optional("blockNumber")?,
+            gas_used: optional("gasUsed")?,
+            status: optional("status")?,
+        })
+    }
+}
+
+/// Do the same as the SQL function `ethereum_hex_to_bytea`
+fn hex_to_bytes(text: &str) -> Result<Vec<u8>, anyhow::Error> {
+    let digits = text
+        .strip_prefix("0x")
+        .filter(|digits| !digits.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid hexadecimal string `{text}`"))?;
+    let bytes = if digits.len() % 2 == 0 {
+        hex::decode(digits)
+    } else {
+        hex::decode(format!("0{digits}"))
+    };
+    bytes.map_err(|e| anyhow::anyhow!("invalid hexadecimal string `{text}`: {e}"))
 }
 
 impl TryFrom<RawTransactionReceipt> for LightTransactionReceipt {
@@ -70,6 +117,59 @@ pub(crate) fn drain_vector<const N: usize>(input: Vec<u8>) -> Result<[u8; N], an
     let start = output.len() - input.len();
     output[start..].iter_mut().set_from(input);
     Ok(output)
+}
+
+#[test]
+fn test_hex_to_bytes() {
+    assert_eq!(vec![1], hex_to_bytes("0x1").unwrap());
+    assert_eq!(vec![0], hex_to_bytes("0x0").unwrap());
+    assert_eq!(
+        vec![0xde, 0xad, 0xbe, 0xef],
+        hex_to_bytes("0xdeadbeef").unwrap()
+    );
+    for text in ["", "0x", "1", "0xzz"] {
+        hex_to_bytes(text).unwrap_err();
+    }
+}
+
+#[test]
+fn test_receipts_from_block() {
+    use json::json;
+
+    let receipts = |value: json::Value| {
+        RawTransactionReceipt::from_block(&json!({ "transaction_receipts": value })).and_then(
+            |receipts| {
+                receipts
+                    .into_iter()
+                    .map(LightTransactionReceipt::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )
+    };
+    let hash = format!("0x{}", "ab".repeat(32));
+
+    // Receipts from before the Byzantium fork do not have a status
+    let act = receipts(json!([
+        { "transactionHash": hash, "transactionIndex": "0x1", "status": "0x0" },
+        { "transactionHash": hash, "transactionIndex": "0x2", "status": null },
+        { "transactionHash": hash, "transactionIndex": "0x3", "status": "0x1", "gasUsed": "0x5208" },
+    ]))
+    .unwrap();
+    let act: Vec<_> = act
+        .iter()
+        .map(|r| (r.transaction_index, r.status, r.gas_used))
+        .collect();
+    assert_eq!(vec![(1, false, 0), (2, true, 0), (3, true, 21000)], act);
+
+    assert!(receipts(json!([])).unwrap().is_empty());
+    assert!(
+        RawTransactionReceipt::from_block(&json!({}))
+            .unwrap()
+            .is_empty()
+    );
+    receipts(json!(null)).unwrap_err();
+    receipts(json!([{ "transactionIndex": "0x1" }])).unwrap_err();
+    receipts(json!([{ "transactionHash": hash, "transactionIndex": 1 }])).unwrap_err();
 }
 
 #[test]

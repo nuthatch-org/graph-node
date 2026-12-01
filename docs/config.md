@@ -138,9 +138,7 @@ setting this to anything other than `"none"`, all nodes must run a version of
 `graph-node` that can read compressed blocks, as older versions will fetch
 compressed blocks from the chain's provider again each time they need them.
 The setting is ignored for chains whose blocks are stored in
-`public.ethereum_blocks`. Subgraphs with call handlers need to know whether
-transactions succeeded; for compressed blocks, they get the receipts for
-that from the chain's provider instead of the block cache.
+`public.ethereum_blocks`.
 
 The configuration for a chain `name` is specified in the section
 `[chains.<name>]`, with the following:
