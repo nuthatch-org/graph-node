@@ -44,9 +44,11 @@ impl BlockCompression {
             return Ok(None);
         };
         let text = json::to_vec(block)?;
-        if text.len() as u64 > MAX_BLOCK_SIZE {
-            return Ok(None);
-        }
+        ensure!(
+            text.len() as u64 <= MAX_BLOCK_SIZE,
+            "the block is too large with {} bytes",
+            text.len()
+        );
         Ok(Some((placeholder, compress(*level, &text)?)))
     }
 }
