@@ -25,11 +25,11 @@ const BATCH_DURATION: Duration = Duration::from_secs(1);
 /// lock have to wait, too. Give up quickly, and try again after a while
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_LOCK_ATTEMPTS: usize = 60;
+const MAX_ATTEMPTS: usize = 60;
 
 /// Do not swap tables if there are more changes than this left to apply since
 /// nobody can use the blocks table while we do that
-const MAX_CHANGES_FOR_SWAP: i64 = 500;
+const MAX_CHANGES_FOR_SWAP: i64 = 50;
 
 pub struct CompressBlocksRequest {
     pub compression: BlockCompression,
@@ -190,7 +190,13 @@ impl Written {
 /// Something that needs a lock that conflicts with using the blocks table
 enum Step {
     Execute(String),
-    Swap(BlockCompression),
+    Swap,
+}
+
+enum Outcome {
+    Done,
+    LockTimeout,
+    TooManyChanges,
 }
 
 /// Compress the blocks in the table `{nsp}.blocks`
@@ -261,43 +267,72 @@ impl BlocksCompressor {
         }
     }
 
-    /// Run `step` in a transaction that gives up quickly if it can't get a lock,
-    /// and try that several times
-    async fn run_step(
+    /// Run `step` in a transaction that gives up quickly if it can't get a lock
+    async fn try_step(
+        &self,
+        conn: &mut AsyncPgConnection,
+        step: &Step,
+    ) -> Result<Outcome, StoreError> {
+        let res = conn
+            .transaction::<_, StoreError, _>(async |conn| {
+                conn.batch_execute(&format!(
+                    "set local lock_timeout = {}",
+                    LOCK_TIMEOUT.as_millis()
+                ))
+                .await?;
+                match step {
+                    Step::Execute(sql) => {
+                        conn.batch_execute(sql).await?;
+                        Ok(Outcome::Done)
+                    }
+                    Step::Swap => self.try_swap(conn).await,
+                }
+            })
+            .await;
+        match res {
+            Err(e) if is_lock_timeout(&e) => Ok(Outcome::LockTimeout),
+            res => res,
+        }
+    }
+
+    /// Return `true` if a step that has been tried `attempts` times is done. If
+    /// it is not, wait for a while or fail if we tried too often
+    async fn is_done(
+        &self,
+        reporter: &mut dyn CompressBlocksReporter,
+        outcome: Outcome,
+        attempts: usize,
+    ) -> Result<bool, StoreError> {
+        let problem = match outcome {
+            Outcome::Done => return Ok(true),
+            Outcome::LockTimeout => format!("could not lock {}", self.blocks),
+            Outcome::TooManyChanges => format!("too many blocks in {} changed", self.blocks),
+        };
+        if attempts >= MAX_ATTEMPTS {
+            return Err(anyhow!("{problem}; giving up after {attempts} attempts").into());
+        }
+        reporter.message(&format!(
+            "{problem}; trying again in {}s",
+            LOCK_RETRY_INTERVAL.as_secs()
+        ));
+        tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+        Ok(false)
+    }
+
+    /// Run the statements in `sql`, and try that several times
+    async fn execute(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
-        step: &Step,
-    ) -> Result<bool, StoreError> {
-        let mut attempt = 1;
+        sql: String,
+    ) -> Result<(), StoreError> {
+        let step = Step::Execute(sql);
+        let mut attempts = 0;
         loop {
-            let res = conn
-                .transaction::<_, StoreError, _>(async |conn| {
-                    conn.batch_execute(&format!(
-                        "set local lock_timeout = {}",
-                        LOCK_TIMEOUT.as_millis()
-                    ))
-                    .await?;
-                    match step {
-                        Step::Execute(sql) => {
-                            conn.batch_execute(sql).await?;
-                            Ok(true)
-                        }
-                        Step::Swap(compression) => self.try_swap(conn, *compression).await,
-                    }
-                })
-                .await;
-            match res {
-                Err(e) if is_lock_timeout(&e) && attempt < MAX_LOCK_ATTEMPTS => {
-                    reporter.message(&format!(
-                        "could not lock {}; trying again in {}s",
-                        self.blocks,
-                        LOCK_RETRY_INTERVAL.as_secs()
-                    ));
-                    attempt += 1;
-                    tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
-                }
-                res => return res,
+            let outcome = self.try_step(conn, &step).await?;
+            attempts += 1;
+            if self.is_done(reporter, outcome, attempts).await? {
+                return Ok(());
             }
         }
     }
@@ -340,8 +375,8 @@ impl BlocksCompressor {
         match self.status(conn).await? {
             CompressBlocksStatus::NotStarted => {
                 self.check(conn).await?;
-                let step = self.setup(conn).await?;
-                self.run_step(conn, reporter, &step).await?;
+                let ddl = self.setup(conn).await?;
+                self.execute(conn, reporter, ddl).await?;
             }
             CompressBlocksStatus::Running(_) => reporter.message("continuing an earlier run"),
             CompressBlocksStatus::Finished => {
@@ -376,17 +411,16 @@ impl BlocksCompressor {
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
-        let step = Step::Execute(format!(
+        let sql = format!(
             "{} drop table if exists {}, {}, {}",
             self.drop_triggers(),
             self.new,
             self.log,
             self.state
-        ));
+        );
         self.lock(conn).await?;
-        let res = self.run_step(conn, reporter, &step).await;
-        self.unlock(conn, res).await?;
-        Ok(())
+        let res = self.execute(conn, reporter, sql).await;
+        self.unlock(conn, res).await
     }
 
     /// Remove the table that was replaced. Return `false` if there is no such table
@@ -398,10 +432,11 @@ impl BlocksCompressor {
         if !self.exists(conn, &self.old).await? {
             return Ok(false);
         }
-        let step = Step::Execute(format!("drop table {}", self.old));
+        let sql = format!("drop table {}", self.old);
         self.lock(conn).await?;
-        let res = self.run_step(conn, reporter, &step).await;
-        self.unlock(conn, res).await
+        let res = self.execute(conn, reporter, sql).await;
+        self.unlock(conn, res).await?;
+        Ok(true)
     }
 
     /// Check that replacing the table does not break anything
@@ -472,8 +507,8 @@ impl BlocksCompressor {
         }
     }
 
-    /// Return the step that creates the tables we need and starts logging changes
-    async fn setup(&self, conn: &mut AsyncPgConnection) -> Result<Step, StoreError> {
+    /// Return the SQL that creates the tables we need and starts logging changes
+    async fn setup(&self, conn: &mut AsyncPgConnection) -> Result<String, StoreError> {
         let Self {
             nsp,
             blocks,
@@ -583,7 +618,7 @@ impl BlocksCompressor {
             select coalesce(min(number), 0), coalesce(max(number), -1) from {blocks};
             "
         );
-        Ok(Step::Execute(ddl))
+        Ok(ddl)
     }
 
     fn drop_triggers(&self) -> String {
@@ -865,10 +900,12 @@ impl BlocksCompressor {
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
-        let step = Step::Swap(req.compression);
+        let mut attempts = 0;
         loop {
             self.catch_up(conn, req, reporter).await?;
-            if self.run_step(conn, reporter, &step).await? {
+            let outcome = self.try_step(conn, &Step::Swap).await?;
+            attempts += 1;
+            if self.is_done(reporter, outcome, attempts).await? {
                 return Ok(());
             }
         }
@@ -876,11 +913,7 @@ impl BlocksCompressor {
 
     /// Replace the blocks table unless too much has changed. Must be run in a
     /// transaction
-    async fn try_swap(
-        &self,
-        conn: &mut AsyncPgConnection,
-        compression: BlockCompression,
-    ) -> Result<bool, StoreError> {
+    async fn try_swap(&self, conn: &mut AsyncPgConnection) -> Result<Outcome, StoreError> {
         conn.batch_execute(&format!(
             "lock table {} in access exclusive mode",
             self.blocks
@@ -888,16 +921,17 @@ impl BlocksCompressor {
         .await?;
         let changes = self.count_changes(conn, MAX_CHANGES_FOR_SWAP + 1).await?;
         if changes > MAX_CHANGES_FOR_SWAP {
-            return Ok(false);
+            return Ok(Outcome::TooManyChanges);
         }
-        while self
-            .apply_changes(conn, compression, MAX_BATCH_SIZE)
-            .await?
-            .0
-            > 0
-        {}
+
+        // Compressing blocks would take too long here. Postgres thinks that arrays
+        // are small and will use an index, no matter what it knows about the log
         conn.batch_execute(&format!(
-            "{drop_triggers}
+            "delete from {new} where hash = any(array(select hash from {log}));
+             insert into {new}(hash, number, parent_hash, data, data_zstd)
+             select hash, number, parent_hash, data, data_zstd
+               from {blocks} where hash = any(array(select hash from {log}));
+             {drop_triggers}
              drop table {log}, {state};
              alter table {blocks} rename to blocks_old;
              alter index {nsp}.blocks_pkey rename to blocks_old_pkey;
@@ -913,7 +947,7 @@ impl BlocksCompressor {
             nsp = self.nsp
         ))
         .await?;
-        Ok(true)
+        Ok(Outcome::Done)
     }
 }
 
