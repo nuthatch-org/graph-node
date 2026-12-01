@@ -925,13 +925,18 @@ mod data {
             Ok(())
         }
 
-        /// Return `true` if we already know that we can store compressed blocks
-        pub(super) fn can_compress(&self) -> bool {
-            match self {
-                Storage::Shared => false,
-                Storage::Private(Schema { blocks, .. }) => {
-                    *blocks.zstd_column.exists.read() == Some(true)
-                }
+        /// Return whether we can store compressed blocks if we can tell without
+        /// asking the database
+        pub(super) fn can_compress(&self) -> Option<bool> {
+            let Storage::Private(Schema { blocks, .. }) = self else {
+                return Some(false);
+            };
+            let column = &blocks.zstd_column;
+            let exists = *column.exists.read();
+            match exists {
+                Some(true) => Some(true),
+                _ if column.start_check() => None,
+                _ => Some(false),
             }
         }
 
@@ -947,12 +952,6 @@ mod data {
                 return Ok(false);
             };
             let column = &blocks.zstd_column;
-            if blocks.has_zstd(conn).await? {
-                return Ok(true);
-            }
-            if !column.start_check() {
-                return Ok(false);
-            }
             if column.check(conn, &blocks.namespace).await? {
                 return Ok(true);
             }
@@ -2774,18 +2773,21 @@ impl ChainStore {
     /// Prepare `block` for writing to the database. Since that can take a while,
     /// it should happen before getting a connection
     async fn encode_block(&self, block: &dyn Block) -> Result<data::EncodedBlock, StoreError> {
-        let compress = self.block_compression != BlockCompression::None
-            && (self.storage.can_compress() || {
-                let mut conn = self.pool.get_permitted().await?;
-                self.storage
-                    .prepare_compression(&self.logger, &mut conn)
-                    .await?
-            });
-        let compression = if compress {
-            self.block_compression
-        } else {
-            BlockCompression::None
-        };
+        let mut compression = self.block_compression;
+        if compression != BlockCompression::None {
+            let can_compress = match self.storage.can_compress() {
+                Some(can_compress) => can_compress,
+                None => {
+                    let mut conn = self.pool.get_permitted().await?;
+                    self.storage
+                        .prepare_compression(&self.logger, &mut conn)
+                        .await?
+                }
+            };
+            if !can_compress {
+                compression = BlockCompression::None;
+            }
+        }
         Ok(data::EncodedBlock::new(&self.logger, block, compression).await)
     }
 
