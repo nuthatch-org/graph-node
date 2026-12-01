@@ -567,6 +567,18 @@ impl BlocksCompressor {
         })
     }
 
+    async fn set_next_block(
+        &self,
+        conn: &mut AsyncPgConnection,
+        next_block: i64,
+    ) -> Result<(), StoreError> {
+        sql_query(format!("update {} set next_block = $1", self.state))
+            .bind::<BigInt, _>(next_block)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     /// Copy all blocks that existed when we started
     async fn copy(
         &self,
@@ -608,10 +620,7 @@ impl BlocksCompressor {
                     .load::<BlockRow>(conn)
                     .await?;
                     let res = self.insert_compressed(conn, req.compression, rows).await?;
-                    sql_query(format!("update {} set next_block = $1", self.state))
-                        .bind::<BigInt, _>(last + 1)
-                        .execute(conn)
-                        .await?;
+                    self.set_next_block(conn, last + 1).await?;
                     Ok(res)
                 })
                 .await?;
@@ -628,6 +637,13 @@ impl BlocksCompressor {
             let min_duration =
                 Duration::from_secs_f64(bytes as f64 / req.max_bytes_per_second.max(1) as f64);
             tokio::time::sleep(min_duration.saturating_sub(elapsed)).await;
+        }
+
+        // The last blocks might have been deleted while we were copying
+        if progress.next_block <= progress.last_block {
+            progress.next_block = progress.last_block + 1;
+            self.set_next_block(conn, progress.next_block).await?;
+            reporter.copied(&progress);
         }
         Ok(())
     }
