@@ -63,6 +63,12 @@ async fn block_ptr(
     Ok(block_ptr_to)
 }
 
+/// `to` is `None` for `--start-block`, which truncates all history rather
+/// than reverting to a block, so the reorg threshold does not apply.
+fn rewind_is_safe(to: Option<BlockNumber>, earliest: BlockNumber, threshold: BlockNumber) -> bool {
+    to.is_none_or(|to| to >= earliest + threshold)
+}
+
 pub async fn run(
     primary: ConnectionPool,
     store: Arc<Store>,
@@ -132,9 +138,12 @@ pub async fn run(
             .ok_or_else(|| anyhow!("failed to locate site for {locator}"))?;
         let deployment_store = subgraph_store.for_site(&site)?;
         let deployment_details = deployment_store.deployment_details_for_id(locator).await?;
-        let block_number_to = block_ptr_to.as_ref().map(|b| b.number).unwrap_or(0);
 
-        if block_number_to < deployment_details.earliest_block_number + ENV_VARS.reorg_threshold() {
+        if !rewind_is_safe(
+            block_ptr_to.as_ref().map(|b| b.number),
+            deployment_details.earliest_block_number,
+            ENV_VARS.reorg_threshold(),
+        ) {
             bail!(
                 "The block number {} is not safe to rewind to for deployment {}. The earliest block number of this deployment is {}. You can only safely rewind to block number {}",
                 block_ptr_to.as_ref().map(|b| b.number).unwrap_or(0),
@@ -196,4 +205,21 @@ pub async fn run(
         pause_or_resume(primary.clone(), sender, locator, false).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewind_is_safe;
+
+    #[test]
+    fn rewind_inside_reorg_threshold_is_unsafe() {
+        assert!(!rewind_is_safe(Some(1_100), 1_000, 250));
+        assert!(rewind_is_safe(Some(1_250), 1_000, 250));
+    }
+
+    #[test]
+    fn truncate_to_start_block_is_safe() {
+        assert!(rewind_is_safe(None, 5_000_000, 250));
+        assert!(rewind_is_safe(None, 0, 250));
+    }
 }

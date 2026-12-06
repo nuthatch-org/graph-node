@@ -992,6 +992,70 @@ async fn check_basic_revert(store: Arc<DieselStore>, deployment: &DeploymentLoca
 }
 
 #[test]
+fn truncate_to_start_block() {
+    run_test_sequentially(|store| async move {
+        remove_subgraphs().await;
+        let subgraph_store = store.subgraph_store();
+
+        let manifest = SubgraphManifest::<graph_chain_ethereum::Chain> {
+            id: TEST_SUBGRAPH_ID.clone(),
+            spec_version: Version::new(1, 3, 0),
+            features: Default::default(),
+            description: None,
+            repository: None,
+            schema: TEST_SUBGRAPH_SCHEMA.clone(),
+            data_sources: vec![],
+            graft: None,
+            templates: vec![],
+            chain: PhantomData,
+            indexer_hints: None,
+        };
+        let start = TEST_BLOCK_1_PTR.clone();
+        let create = DeploymentCreate::new(String::new(), &manifest, Some(start.clone()));
+        let deployment = subgraph_store
+            .create_subgraph_deployment(
+                SubgraphName::new("test/truncate").unwrap(),
+                &TEST_SUBGRAPH_SCHEMA,
+                create,
+                NodeId::new("test").unwrap(),
+                NETWORK_NAME.to_string(),
+                SubgraphVersionSwitchingMode::Instant,
+            )
+            .await
+            .unwrap();
+
+        let entity = create_test_entity(
+            "1",
+            &USER_TYPE,
+            "Johnton",
+            "j@email.com",
+            67,
+            1.0,
+            false,
+            None,
+            0,
+        );
+        transact_and_wait(
+            &subgraph_store,
+            &deployment,
+            TEST_BLOCK_2_PTR.clone(),
+            vec![entity],
+        )
+        .await
+        .unwrap();
+
+        subgraph_store
+            .truncate(deployment.id.into(), start.clone())
+            .await
+            .expect("truncating to the start block succeeds");
+
+        let state = deployment_state(store.as_ref(), &deployment.hash).await;
+        assert_eq!(start, state.latest_block);
+        assert_eq!(start.number, state.earliest_block_number);
+    })
+}
+
+#[test]
 fn revert_block_basic_user() {
     run_test(|store, _, deployment| async move {
         let count = get_entity_count(store.clone(), &deployment.hash).await;
