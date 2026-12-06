@@ -44,10 +44,7 @@ impl Timestamp {
     }
 
     pub fn from_microseconds_since_epoch(micros: i64) -> Result<Self, TimestampError> {
-        let secs = micros / 1_000_000;
-        let ns = (micros % 1_000_000) * 1_000;
-
-        match DateTime::from_timestamp(secs, ns as u32) {
+        match DateTime::from_timestamp_micros(micros) {
             Some(dt) => Ok(Self(dt)),
             None => Err(TimestampError::InvalidTimestamp),
         }
@@ -121,5 +118,27 @@ impl FromSql<diesel::sql_types::Timestamptz, diesel::pg::Pg> for Timestamp {
     fn from_sql(value: PgValue) -> diesel::deserialize::Result<Self> {
         <DateTime<Utc> as FromSql<diesel::sql_types::Timestamptz, _>>::from_sql(value)
             .map(Timestamp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_micros_with_fraction_round_trip() {
+        let ts = Timestamp::from_microseconds_since_epoch(-1_500_000).unwrap();
+        assert_eq!(ts.0.to_rfc3339(), "1969-12-31T23:59:58.500+00:00");
+        assert_eq!(ts.as_microseconds_since_epoch(), -1_500_000);
+
+        let ts = Timestamp::from_microseconds_since_epoch(-1).unwrap();
+        assert_eq!(ts.as_microseconds_since_epoch(), -1);
+    }
+
+    #[test]
+    fn non_negative_micros_unchanged() {
+        let ts = Timestamp::from_microseconds_since_epoch(1_500_000).unwrap();
+        assert_eq!(ts.0.to_rfc3339(), "1970-01-01T00:00:01.500+00:00");
+        assert_eq!(ts.as_microseconds_since_epoch(), 1_500_000);
     }
 }
