@@ -1376,6 +1376,20 @@ impl DeploymentStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.pool.get_permitted().await?;
 
+        // Truncating drops the data copied from the graft base, and the
+        // copy never re-runs once the head is set
+        let info = self
+            .subgraph_info_with_conn(&mut conn, site.cheap_clone())
+            .await?;
+        if let Some(graft_block) = info.graft_block {
+            return Err(internal_error!(
+                "Can not truncate subgraph `{}` as it was grafted at block {} \
+                        and truncating would discard the grafted data",
+                site.deployment.clone(),
+                graft_block
+            ));
+        }
+
         let block_ptr_from = Self::block_ptr_with_conn(&mut conn, site.cheap_clone()).await?;
 
         // Sanity check on block numbers

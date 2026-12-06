@@ -11,7 +11,9 @@ use lazy_static::lazy_static;
 use std::{marker::PhantomData, str::FromStr};
 use test_store::*;
 
-use graph::components::store::{DeploymentLocator, ReadStore, WritableStore};
+use graph::components::store::{
+    DeploymentLocator, PruneReporter, PruneRequest, ReadStore, WritableStore,
+};
 use graph::data::subgraph::*;
 use graph::{
     blockchain::DataSource,
@@ -1044,6 +1046,31 @@ fn truncate_to_start_block() {
         .await
         .unwrap();
 
+        transact_and_wait(
+            &subgraph_store,
+            &deployment,
+            TEST_BLOCK_3_PTR.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        // Raise the earliest block above the start block, so that truncate
+        // has to move it back rather than leave it alone
+        struct Progress;
+        impl PruneReporter for Progress {}
+        let req =
+            PruneRequest::new(&deployment, 1, 0, start.number, TEST_BLOCK_3_PTR.number).unwrap();
+        subgraph_store
+            .prune(Box::new(Progress), &deployment, req)
+            .await
+            .expect("pruning works");
+
+        let state = deployment_state(store.as_ref(), &deployment.hash).await;
+        assert_eq!(TEST_BLOCK_3_PTR.number - 1, state.earliest_block_number);
+        assert!(state.earliest_block_number > start.number);
+        assert_eq!(1, get_entity_count(store.clone(), &deployment.hash).await);
+
         subgraph_store
             .truncate(deployment.id.into(), start.clone())
             .await
@@ -1052,6 +1079,12 @@ fn truncate_to_start_block() {
         let state = deployment_state(store.as_ref(), &deployment.hash).await;
         assert_eq!(start, state.latest_block);
         assert_eq!(start.number, state.earliest_block_number);
+        assert_eq!(0, get_entity_count(store.clone(), &deployment.hash).await);
+        let remaining = subgraph_store
+            .find(user_query())
+            .await
+            .expect("store.find operation failed");
+        assert!(remaining.is_empty());
     })
 }
 
