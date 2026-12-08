@@ -612,17 +612,17 @@ pub enum CallCacheCommand {
         #[clap(long, conflicts_with_all = &["from", "to"])]
         remove_entire_cache: bool,
         /// Remove the cache for contracts that have not been accessed in the last <TTL_DAYS> days
-        #[clap(long, conflicts_with_all = &["from", "to", "remove-entire-cache"], value_parser = clap::value_parser!(u32).range(1..))]
+        #[clap(long, conflicts_with_all = &["from", "to", "remove_entire_cache"], value_parser = clap::value_parser!(u32).range(1..))]
         ttl_days: Option<u32>,
         /// Maximum number of contracts to evict. When set, the effective TTL
         /// is increased so that at most this many contracts are deleted.
         #[clap(long, requires = "ttl_days")]
         max_contracts: Option<usize>,
         /// Starting block number
-        #[clap(long, short, conflicts_with = "remove-entire-cache", requires = "to")]
+        #[clap(long, short, conflicts_with = "remove_entire_cache", requires = "to")]
         from: Option<i32>,
         /// Ending block number
-        #[clap(long, short, conflicts_with = "remove-entire-cache", requires = "from")]
+        #[clap(long, short, conflicts_with = "remove_entire_cache", requires = "from")]
         to: Option<i32>,
     },
 }
@@ -1818,5 +1818,40 @@ fn make_deployment_selector(
         DeploymentSearch::Hash { hash, shard } => Subgraph { hash, shard },
         DeploymentSearch::All => All,
         DeploymentSearch::Deployment { namespace } => Schema(namespace),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Opt::command().debug_assert();
+    }
+
+    #[test]
+    fn call_cache_remove_conflicts() {
+        let parse = |args: &[&str]| {
+            let mut v = vec![
+                "graphman",
+                "--config",
+                "graph-node.toml",
+                "chain",
+                "call-cache",
+                "ethereum",
+                "remove",
+            ];
+            v.extend_from_slice(args);
+            Opt::try_parse_from(v)
+        };
+        let r = parse(&["--remove-entire-cache"]);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(parse(&["--ttl-days", "7"]).is_ok());
+        assert!(parse(&["--from", "1", "--to", "2"]).is_ok());
+        assert!(parse(&["--remove-entire-cache", "--ttl-days", "7"]).is_err());
+        assert!(parse(&["--remove-entire-cache", "--from", "1", "--to", "2"]).is_err());
+        assert!(parse(&["--ttl-days", "7", "--from", "1", "--to", "2"]).is_err());
     }
 }
