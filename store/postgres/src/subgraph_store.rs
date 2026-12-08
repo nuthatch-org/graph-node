@@ -535,7 +535,7 @@ impl SubgraphStore {
         let site = match action {
             RestoreAction::Create { active } => {
                 pconn
-                    .create_site(
+                    .create_site_for_restore(
                         shard,
                         metadata.deployment.clone(),
                         metadata.network.clone(),
@@ -556,7 +556,7 @@ impl SubgraphStore {
                 drop(pconn);
                 let mut pconn = self.primary_conn().await?;
                 pconn
-                    .create_site(
+                    .create_site_for_restore(
                         shard,
                         metadata.deployment.clone(),
                         metadata.network.clone(),
@@ -568,9 +568,43 @@ impl SubgraphStore {
         };
 
         let site = Arc::new(site);
+        let result = self
+            .restore_into_site(
+                site.cheap_clone(),
+                dir,
+                &metadata,
+                name,
+                node,
+                version_switching_mode,
+                reporter,
+            )
+            .await;
+
+        // Whether the restore worked or not, the site is no longer being
+        // restored. If it failed, the site is unassigned and the unused
+        // deployment job will clean it up as it always did.
+        let cleared = async {
+            let mut pconn = self.primary_conn().await?;
+            pconn.restore_finished(&site).await
+        }
+        .await;
+        result?;
+        cleared
+    }
+
+    async fn restore_into_site(
+        &self,
+        site: Arc<Site>,
+        dir: &std::path::Path,
+        metadata: &crate::relational::dump::Metadata,
+        name: SubgraphName,
+        node: NodeId,
+        version_switching_mode: SubgraphVersionSwitchingMode,
+        reporter: &mut dyn RestoreReporter,
+    ) -> Result<(), StoreError> {
         let store = self.for_site(&site)?;
         store
-            .restore(site.cheap_clone(), dir, &metadata, &mut *reporter)
+            .restore(site.cheap_clone(), dir, metadata, &mut *reporter)
             .await?;
 
         // Link the restored deployment to the subgraph name and assign it
@@ -1061,6 +1095,16 @@ impl Inner {
 
         // Check that deployment is not assigned
         let mut removable = self.mirror.assigned_node(site.as_ref()).await?.is_none();
+
+        // Check that it is not the target of a restore that is still running
+        if self
+            .primary_conn()
+            .await?
+            .is_restoring(site.as_ref())
+            .await?
+        {
+            removable = false;
+        }
 
         // Check that it is not current/pending for any subgraph if it is
         // the active deployment of that subgraph

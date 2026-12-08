@@ -1,7 +1,7 @@
 use graph::{
     components::{
         server::index_node::VersionInfo,
-        store::{DeploymentId, DeploymentLocator, StatusStore},
+        store::{DeploymentId, DeploymentLocator, DeploymentSchemaVersion, StatusStore},
     },
     data::{
         query::QueryTarget,
@@ -18,8 +18,8 @@ use graph::{
     schema::InputSchema,
     semver::Version,
 };
-use graph_store_postgres::SubgraphStore;
 use graph_store_postgres::layout_for_tests::Connection as Primary;
+use graph_store_postgres::{PRIMARY_SHARD, SubgraphStore};
 use std::{collections::HashSet, marker::PhantomData, sync::Arc};
 use test_store::*;
 
@@ -1230,5 +1230,57 @@ fn fail_unfail_non_deterministic_error_noop() {
         assert_eq!(Some(1), vi.latest_ethereum_block_number);
 
         test_store::remove_subgraphs().await;
+    })
+}
+
+/// A deployment that is being restored has a site but no assignment until
+/// the restore finishes. It must not be recorded as unused or removed while
+/// the restore is running.
+#[test]
+fn restoring_deployment_is_not_unused() {
+    run_test_sequentially(|store| async move {
+        remove_subgraphs().await;
+        let hash = DeploymentHash::new("restoring_deployment_is_not_unused").unwrap();
+
+        let mut primary = primary_connection().await;
+        let site = primary
+            .create_site_for_restore(
+                PRIMARY_SHARD.clone(),
+                hash,
+                NETWORK_NAME.to_string(),
+                DeploymentSchemaVersion::LATEST,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(primary.is_restoring(&site).await.unwrap());
+
+        // While the restore runs, the site is neither detected as unused ...
+        let detected = primary.detect_unused_deployments().await.unwrap();
+        assert!(!detected.iter().any(|s| s.id == site.id));
+
+        // ... nor removed, even if an `unused_deployments` entry exists
+        store
+            .subgraph_store()
+            .remove_deployment(site.id)
+            .await
+            .unwrap();
+        let sites = primary.find_sites_for_network(NETWORK_NAME).await.unwrap();
+        assert!(sites.iter().any(|s| s.id == site.id));
+
+        // Once the restore is done, it behaves like any other unassigned site
+        primary.restore_finished(&site).await.unwrap();
+        assert!(!primary.is_restoring(&site).await.unwrap());
+        let detected = primary.detect_unused_deployments().await.unwrap();
+        assert!(detected.iter().any(|s| s.id == site.id));
+        store
+            .subgraph_store()
+            .remove_deployment(site.id)
+            .await
+            .unwrap();
+        let sites = primary.find_sites_for_network(NETWORK_NAME).await.unwrap();
+        assert!(!sites.iter().any(|s| s.id == site.id));
+
+        remove_subgraphs().await;
     })
 }

@@ -123,6 +123,13 @@ table! {
 }
 
 table! {
+    active_restores(id) {
+        id -> Integer,
+        started_at -> Timestamptz,
+    }
+}
+
+table! {
     public.ens_names(hash) {
         hash -> Varchar,
         name -> Varchar,
@@ -191,6 +198,7 @@ allow_tables_to_appear_in_same_query!(
     deployment_schemas,
     unused_deployments,
     active_copies,
+    active_restores,
 );
 
 /// Information about the database schema that stores the entities for a
@@ -1783,6 +1791,7 @@ impl Connection {
     /// primary will be filled in `unused_deployments`
     pub async fn detect_unused_deployments(&mut self) -> Result<Vec<Site>, StoreError> {
         use active_copies as cp;
+        use active_restores as ar;
         use deployment_schemas as ds;
         use subgraph as s;
         use subgraph_deployment_assignment as a;
@@ -1803,6 +1812,8 @@ impl Connection {
             .filter(v::deployment.eq(ds::subgraph));
         // Deployment is the source of an in-progress copy
         let copy_src = cp::table.filter(cp::src.eq(ds::id));
+        // Deployment is the target of a restore that is still running
+        let restoring = ar::table.filter(ar::id.eq(ds::id));
 
         // Subgraphs that used a deployment
         let used_by = s::table
@@ -1817,10 +1828,12 @@ impl Connection {
         //    pending version of a subgraph. The rest of the system makes
         //    sure that there is always one active copy of a deployment
         // 3. It is not the source of a currently running copy operation
+        // 4. It is not the target of a currently running restore
         let unused = ds::table
             .filter(not(exists(assigned)))
             .filter(not(ds::active).or(not(exists(current_or_pending))))
             .filter(not(exists(copy_src)))
+            .filter(not(exists(restoring)))
             .select((
                 ds::id,
                 ds::created_at,
@@ -2015,6 +2028,56 @@ impl Connection {
                 cp::queued_at.eq(sql("now()")),
             ))
             .on_conflict_do_nothing()
+            .execute(&mut self.conn)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Create a site for a restore and mark it as being restored in a
+    /// single transaction, so that there is no window in which the site
+    /// exists without the marker. The marker keeps the unused deployment
+    /// job from removing the site while the restore, which can take hours,
+    /// is still running. Use `restore_finished` to remove the marker.
+    pub async fn create_site_for_restore(
+        &mut self,
+        shard: Shard,
+        deployment: DeploymentHash,
+        network: String,
+        schema_version: DeploymentSchemaVersion,
+        active: bool,
+    ) -> Result<Site, StoreError> {
+        use active_restores as ar;
+
+        self.transaction(async |pconn| {
+            let site = pconn
+                .create_site(shard, deployment, network, schema_version, active)
+                .await?;
+            insert_into(ar::table)
+                .values(ar::id.eq(site.id))
+                .execute(&mut pconn.conn)
+                .await?;
+            Ok(site)
+        })
+        .await
+    }
+
+    /// Return `true` if `site` is the target of a restore that has not
+    /// finished yet
+    pub async fn is_restoring(&mut self, site: &Site) -> Result<bool, StoreError> {
+        use active_restores as ar;
+
+        select(exists(ar::table.filter(ar::id.eq(site.id))))
+            .get_result::<bool>(&mut self.conn)
+            .await
+            .map_err(StoreError::from)
+    }
+
+    /// Remove the marker that `create_site_for_restore` set
+    pub async fn restore_finished(&mut self, site: &Site) -> Result<(), StoreError> {
+        use active_restores as ar;
+
+        delete(ar::table.filter(ar::id.eq(site.id)))
             .execute(&mut self.conn)
             .await?;
 
