@@ -17,6 +17,8 @@ use graph::env::{EnvVars, TEST_WITH_NO_REORG};
 use graph::ipfs::test_utils::add_files_to_local_ipfs_node_for_testing;
 use graph::object;
 use graph::prelude::alloy::primitives::{Address, B256, U256};
+use graph::prelude::diesel::connection::SimpleConnection;
+use graph::prelude::diesel::{Connection, PgConnection};
 use graph::prelude::{CheapClone, SubgraphName, SubgraphStore, hex};
 use graph_tests::fixture::ethereum::{
     chain, empty_block, generate_empty_blocks_for_range, genesis, push_test_command, push_test_log,
@@ -31,12 +33,18 @@ use graph_chain_ethereum::{
     trigger::{EthereumBlockTriggerType, EthereumTrigger},
 };
 
+use graph_tests::fixture::faulty_store::{Faults, FaultyStore};
 use graph_tests::fixture::{
     self, MockAdapterSelector, NoopAdapterSelector, StaticArweaveResolver, TestChainTrait,
     TestContext, TestInfo, test_ptr, test_ptr_reorged,
 };
 use graph_tests::recipe::{RunnerTestRecipe, build_subgraph_with_pnpm_cmd_and_arg};
 use slog::{Discard, Logger, o};
+use tokio::sync::Mutex;
+
+// Tests that deploy the same subgraph share a deployment hash and must not overlap.
+static END_BLOCK: Mutex<()> = Mutex::const_new(());
+static FATAL_ERROR: Mutex<()> = Mutex::const_new(());
 
 fn assert_eq_ignore_backtrace(err: &SubgraphError, expected: &SubgraphError) {
     let equal = {
@@ -441,6 +449,7 @@ async fn derived_loaders() {
 
 #[graph::test]
 async fn end_block() -> anyhow::Result<()> {
+    let _lock = END_BLOCK.lock().await;
     let RunnerTestRecipe { stores, test_info } =
         RunnerTestRecipe::new("end_block", "end-block").await;
     // This test is to test the end_block feature which enables datasources to stop indexing
@@ -1097,6 +1106,7 @@ async fn retry_create_ds() {
 
 #[graph::test]
 async fn fatal_error() -> anyhow::Result<()> {
+    let _lock = FATAL_ERROR.lock().await;
     let RunnerTestRecipe { stores, test_info } =
         RunnerTestRecipe::new("fatal_error", "fatal-error").await;
 
@@ -1430,6 +1440,7 @@ async fn skip_duplicates() {
 /// 5. At block 3: unfail succeeds, health → Healthy
 #[graph::test]
 async fn non_deterministic_unfail_retries_until_error_block() -> anyhow::Result<()> {
+    let _lock = END_BLOCK.lock().await;
     let RunnerTestRecipe { stores, test_info } =
         RunnerTestRecipe::new("non_deterministic_unfail_retries", "end-block").await;
 
@@ -1490,5 +1501,215 @@ async fn non_deterministic_unfail_retries_until_error_block() -> anyhow::Result<
     assert!(status.health == SubgraphHealth::Healthy);
     assert!(status.fatal_error.is_none());
 
+    Ok(())
+}
+
+fn fast_retry() -> EnvVars {
+    let mut env_vars = EnvVars::from_env().unwrap();
+    env_vars.subgraph_error_retry_ceil = Duration::from_secs(1);
+    env_vars
+}
+
+async fn head(ctx: &TestContext) -> Option<i32> {
+    let store = ctx
+        .store
+        .clone()
+        .writable(ctx.logger.clone(), ctx.deployment.id, Arc::new(vec![]))
+        .await
+        .unwrap();
+    store.block_ptr().map(|ptr| ptr.number)
+}
+
+/// Runs blocks 0..=3 over a store with the given faults; the runner must get to the end.
+async fn sync_through_store_faults(test_name: &str, faults: Faults) -> anyhow::Result<()> {
+    let _lock = END_BLOCK.lock().await;
+    let RunnerTestRecipe { stores, test_info } =
+        RunnerTestRecipe::new(test_name, "end-block").await;
+    let blocks = {
+        let block_0 = genesis();
+        let block_1 = empty_block(block_0.ptr(), test_ptr(1));
+        let block_2 = empty_block(block_1.ptr(), test_ptr(2));
+        let block_3 = empty_block(block_2.ptr(), test_ptr(3));
+        vec![block_0, block_1, block_2, block_3]
+    };
+    let chain = chain(&test_info.test_name, blocks, &stores, None).await;
+    let ctx = fixture::setup(&test_info, &stores, &chain, None, Some(fast_retry())).await;
+
+    let faults = Arc::new(faults);
+    let mut runner = ctx.runner(test_ptr(3)).await;
+    runner.wrap_store_for_test(|store| FaultyStore::wrap(store, faults.clone()));
+    tokio::time::timeout(Duration::from_secs(30), runner.run_for_test(false))
+        .await
+        .expect("runner never got past the store fault")?;
+
+    for fault in [
+        &faults.transact,
+        &faults.health,
+        &faults.fail_subgraph,
+        &faults.unfail_non_deterministic,
+        &faults.restart,
+    ] {
+        assert_eq!(fault.load(atomic::Ordering::SeqCst), 0, "fault not reached");
+    }
+    assert_eq!(head(&ctx).await, Some(3));
+    assert!(ctx.indexing_status().await.health == SubgraphHealth::Healthy);
+    Ok(())
+}
+
+#[graph::test]
+async fn store_outage_while_reading_health() -> anyhow::Result<()> {
+    let faults = Faults {
+        transact: 1.into(),
+        health: 1.into(),
+        ..Default::default()
+    };
+    sync_through_store_faults("outage_health", faults).await
+}
+
+#[graph::test]
+async fn store_outage_while_recording_error() -> anyhow::Result<()> {
+    let faults = Faults {
+        transact: 1.into(),
+        fail_subgraph: 1.into(),
+        ..Default::default()
+    };
+    sync_through_store_faults("outage_record", faults).await
+}
+
+#[graph::test]
+async fn store_outage_while_unfailing() -> anyhow::Result<()> {
+    let faults = Faults {
+        unfail_non_deterministic: 1.into(),
+        ..Default::default()
+    };
+    sync_through_store_faults("outage_unfail", faults).await
+}
+
+#[graph::test]
+async fn store_outage_poisons_writer() -> anyhow::Result<()> {
+    let faults = Faults {
+        transact: 1.into(),
+        poisons: true.into(),
+        ..Default::default()
+    };
+    sync_through_store_faults("outage_poisoned", faults).await
+}
+
+#[graph::test]
+async fn store_outage_while_restarting() -> anyhow::Result<()> {
+    let faults = Faults {
+        restart: 2.into(),
+        ..Default::default()
+    };
+    sync_through_store_faults("outage_restart", faults).await
+}
+
+#[graph::test]
+async fn store_outage_runner_can_still_be_unassigned() -> anyhow::Result<()> {
+    let _lock = END_BLOCK.lock().await;
+    let RunnerTestRecipe { stores, test_info } =
+        RunnerTestRecipe::new("outage_unassign", "end-block").await;
+    let block_0 = genesis();
+    let block_1 = empty_block(block_0.ptr(), test_ptr(1));
+    let chain = chain(&test_info.test_name, vec![block_0, block_1], &stores, None).await;
+    let ctx = fixture::setup(&test_info, &stores, &chain, None, Some(fast_retry())).await;
+
+    let faults = Arc::new(Faults {
+        restart: usize::MAX.into(),
+        ..Default::default()
+    });
+    let mut runner = ctx.runner(test_ptr(1)).await;
+    runner.wrap_store_for_test(|store| FaultyStore::wrap(store, faults.clone()));
+    let instances = runner.context().instances.cheap_clone();
+
+    let run = tokio::time::timeout(Duration::from_secs(20), runner.run_for_test(false));
+    let (res, ()) = tokio::join!(run, async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        instances.remove(&ctx.deployment.id);
+    });
+    res.expect("runner kept retrying after being unassigned")?;
+    assert_eq!(head(&ctx).await, None);
+    Ok(())
+}
+
+#[graph::test]
+async fn store_outage_while_reading_chain_head() -> anyhow::Result<()> {
+    let _lock = END_BLOCK.lock().await;
+    let RunnerTestRecipe { stores, test_info } =
+        RunnerTestRecipe::new("outage_chain_head", "end-block").await;
+    let blocks = {
+        let block_0 = genesis();
+        // Without triggers the runner asks for the chain head to decide whether to skip.
+        let mut block_1 = empty_block(block_0.ptr(), test_ptr(1));
+        block_1.trigger_data.clear();
+        let block_2 = empty_block(block_1.ptr(), test_ptr(2));
+        vec![block_0, block_1, block_2]
+    };
+    let chain = chain(&test_info.test_name, blocks, &stores, None).await;
+    let ctx = fixture::setup(&test_info, &stores, &chain, None, Some(fast_retry())).await;
+    let url = std::env::var("THEGRAPH_STORE_POSTGRES_DIESEL_URL")?;
+    let mut conn = PgConnection::establish(&url)?;
+    let mut restore = PgConnection::establish(&url)?;
+    let rename = |from: &str, to: &str| format!("alter table public.{from} rename to {to}");
+
+    // Break the chain head query only once block 0 is in, so block 1 is the first to meet it.
+    let faults = Arc::new(Faults::default());
+    let break_sql = rename("ethereum_networks", "ethereum_networks_outage");
+    let (broke, broken) = tokio::sync::oneshot::channel();
+    *faults.after_transact.lock().unwrap() = Some(Box::new(move || {
+        conn.batch_execute(&break_sql).unwrap();
+        broke.send(()).unwrap();
+    }));
+    let mut runner = ctx.runner(test_ptr(2)).await;
+    runner.wrap_store_for_test(|store| FaultyStore::wrap(store, faults.clone()));
+
+    let run = tokio::time::timeout(Duration::from_secs(30), runner.run_for_test(false));
+    let (res, restored) = tokio::join!(run, async {
+        broken.await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        restore.batch_execute(&rename("ethereum_networks_outage", "ethereum_networks"))?;
+        anyhow::Ok(())
+    });
+    restored?;
+    res.expect("runner never recovered")?;
+    assert_eq!(head(&ctx).await, Some(2));
+    Ok(())
+}
+
+#[graph::test]
+async fn store_outage_while_recording_deterministic_error() -> anyhow::Result<()> {
+    let _lock = FATAL_ERROR.lock().await;
+    let RunnerTestRecipe { stores, test_info } =
+        RunnerTestRecipe::new("outage_deterministic", "fatal-error").await;
+    let blocks = {
+        let block_0 = genesis();
+        let block_1 = empty_block(block_0.ptr(), test_ptr(1));
+        let block_2 = empty_block(block_1.ptr(), test_ptr(2));
+        let block_3 = empty_block(block_2.ptr(), test_ptr(3));
+        let block_4 = empty_block(block_3.ptr(), test_ptr(4));
+        vec![block_0, block_1, block_2, block_3, block_4]
+    };
+    let chain = chain(&test_info.test_name, blocks, &stores, None).await;
+    let ctx = fixture::setup(&test_info, &stores, &chain, None, Some(fast_retry())).await;
+
+    let faults = Arc::new(Faults {
+        fail_subgraph: 1.into(),
+        ..Default::default()
+    });
+    let mut runner = ctx.runner(test_ptr(4)).await;
+    runner.wrap_store_for_test(|store| FaultyStore::wrap(store, faults.clone()));
+    let res = tokio::time::timeout(Duration::from_secs(30), runner.run_for_test(false))
+        .await
+        .expect("runner did not stop");
+
+    assert_eq!(
+        head(&ctx).await,
+        Some(3),
+        "indexed past a deterministic error"
+    );
+    assert!(res.is_err());
+    let status = ctx.indexing_status().await;
+    assert!(status.health == SubgraphHealth::Failed);
+    assert!(status.fatal_error.unwrap().deterministic);
     Ok(())
 }

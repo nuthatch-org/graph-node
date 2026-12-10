@@ -142,6 +142,17 @@ where
     }
 
     #[cfg(debug_assertions)]
+    pub fn wrap_store_for_test(
+        &mut self,
+        wrap: impl FnOnce(
+            Arc<dyn graph::components::store::WritableStore>,
+        ) -> Arc<dyn graph::components::store::WritableStore>,
+    ) {
+        let store = wrap(self.inputs.store.cheap_clone());
+        self.inputs = Arc::new(self.inputs.with_store(store));
+    }
+
+    #[cfg(debug_assertions)]
     pub async fn run_for_test(self, break_on_restart: bool) -> Result<Self, Error> {
         self.run_inner(break_on_restart).await.map_err(Into::into)
     }
@@ -417,14 +428,13 @@ where
     ) -> Result<RunnerState<C>, SubgraphRunnerError> {
         debug!(self.logger, "Starting or restarting subgraph"; "reason" => ?reason);
 
-        // If restarting due to store error, try to restart the store
-        if matches!(reason, RestartReason::StoreError) {
-            let store = self.inputs.store.cheap_clone();
-            if let Some(store) = store.restart().await? {
-                let last_good_block = store.block_ptr().map(|ptr| ptr.number).unwrap_or(0);
-                self.revert_state_to(last_good_block);
-                self.inputs = Arc::new(self.inputs.with_store(store));
-            }
+        // Whatever the reason: this is the only place a poisoned writer is replaced, and
+        // the retry after a non-deterministic error arrives as DynamicDataSourceCreated.
+        let store = self.inputs.store.cheap_clone();
+        if let Some(store) = store.restart().await? {
+            let last_good_block = store.block_ptr().map(|ptr| ptr.number).unwrap_or(0);
+            self.revert_state_to(last_good_block);
+            self.inputs = Arc::new(self.inputs.with_store(store));
         }
 
         let block_stream = self.start_block_stream().await?;
@@ -461,6 +471,30 @@ where
         Ok(self)
     }
 
+    /// Starting the block stream can fail while the store or chain is briefly unreachable.
+    /// Nothing restarts a runner that returns, so back off and try again instead.
+    async fn retry_after(
+        &mut self,
+        err: Error,
+        next: RunnerState<C>,
+    ) -> Result<RunnerState<C>, SubgraphRunnerError> {
+        // Without a stream there is nothing yet for an unassignment to cancel.
+        if self.cancel_handle.is_none() {
+            let guard = CancelGuard::new();
+            self.cancel_handle = Some(guard.handle());
+            self.ctx.instances.insert(self.inputs.deployment.id, guard);
+        }
+        self.metrics.subgraph.deployment_status.failed();
+        error!(self.logger, "Subgraph failed to start, retrying: {:#}", err;
+            "attempt" => self.state.backoff.attempt,
+            "retry_delay_s" => self.state.backoff.delay().as_secs());
+        self.state.backoff.sleep_async().await;
+        if self.is_canceled() {
+            return self.cancel();
+        }
+        Ok(next)
+    }
+
     pub async fn run(self) -> Result<(), SubgraphRunnerError> {
         self.run_inner(false).await.map(|_| ())
     }
@@ -492,7 +526,12 @@ where
 
         loop {
             self.runner_state = match std::mem::take(&mut self.runner_state) {
-                RunnerState::Initializing => self.initialize().await?,
+                RunnerState::Initializing => match self.initialize().await {
+                    Err(SubgraphRunnerError::Unknown(e)) => {
+                        self.retry_after(e, RunnerState::Initializing).await?
+                    }
+                    res => res?,
+                },
 
                 RunnerState::Restarting { reason } => {
                     if break_on_restart && has_processed_blocks {
@@ -502,7 +541,13 @@ where
                             reason: StopReason::Canceled,
                         }
                     } else {
-                        self.restart(reason).await?
+                        match self.restart(reason).await {
+                            Err(SubgraphRunnerError::Unknown(e)) => {
+                                self.retry_after(e, RunnerState::Restarting { reason })
+                                    .await?
+                            }
+                            res => res?,
+                        }
                     }
                 }
 
@@ -566,8 +611,12 @@ where
         if block.trigger_count() == 0
             && self.state.skip_ptr_updates_timer.elapsed() <= SKIP_PTR_UPDATES_THRESHOLD
             && !self.inputs.store.is_deployment_synced()
-            && !close_to_chain_head(&block_ptr, &self.inputs.chain.chain_head_ptr().await?, 1000)
             && !max_end_block_reached
+            // On error, process the block: a lasting outage then gets the usual retry.
+            && matches!(
+                self.inputs.chain.chain_head_ptr().await,
+                Ok(head) if !close_to_chain_head(&block_ptr, &head, 1000)
+            )
         {
             // Skip this block and continue with the same stream
             return Ok(RunnerState::AwaitingBlock { block_stream });
@@ -1313,11 +1362,19 @@ where
                 if self.state.should_try_unfail_non_deterministic {
                     // If the deployment head advanced, we can unfail
                     // the non-deterministic error (if there's any).
-                    let outcome = self
+                    let outcome = match self
                         .inputs
                         .store
                         .unfail_non_deterministic_error(&block_ptr)
-                        .await?;
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(e) => {
+                            warn!(self.logger, "Failed to unfail subgraph, will try again on the next block";
+                                "error" => format!("{:#}", e));
+                            UnfailOutcome::BehindErrorBlock
+                        }
+                    };
 
                     // Stop trying unless we're still behind the error block.
                     if outcome != UnfailOutcome::BehindErrorBlock {
@@ -1399,7 +1456,20 @@ where
                     let message = format!("{:#}", e).replace('\n', "\t");
                     let err = anyhow!("{}, code: {}", message, LogCode::SubgraphSyncingFailure);
 
-                    self.fail_subgraph(message, Some(block_ptr), true).await?;
+                    // Retry in place: the pointer may already be past this block with its
+                    // entities discarded, so a restart would index on without them.
+                    while let Err(e) = self
+                        .fail_subgraph(message.clone(), Some(block_ptr.clone()), true)
+                        .await
+                    {
+                        error!(self.logger, "Failed to record deterministic error, retrying: {:#}", e;
+                            "attempt" => self.state.backoff.attempt,
+                            "retry_delay_s" => self.state.backoff.delay().as_secs());
+                        self.state.backoff.sleep_async().await;
+                        if self.is_canceled() {
+                            break;
+                        }
+                    }
 
                     Err(err)
                 }
@@ -1426,8 +1496,15 @@ where
                     //
                     // If we don't do this check we would keep adding the same error to the
                     // database.
-                    if !self.inputs.store.health().await?.is_failed() {
-                        self.fail_subgraph(message, Some(block_ptr), false).await?;
+                    //
+                    // An error here usually shares the cause of the one being handled, and
+                    // must not end the runner: the retry will record it.
+                    let failed = self.inputs.store.health().await.map(|h| h.is_failed());
+                    if !matches!(failed, Ok(true))
+                        && let Err(e) = self.fail_subgraph(message, Some(block_ptr), false).await
+                    {
+                        warn!(self.logger, "Failed to record non-deterministic error";
+                            "error" => format!("{:#}", e));
                     }
 
                     // Sleep before restarting.

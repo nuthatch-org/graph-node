@@ -67,6 +67,8 @@ use tokio::fs::read_to_string;
 
 const NODE_ID: &str = "default";
 
+pub mod faulty_store;
+
 pub fn test_ptr(n: BlockNumber) -> BlockPtr {
     test_ptr_reorged(n, 0)
 }
