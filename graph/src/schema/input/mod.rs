@@ -2547,7 +2547,7 @@ mod validations {
                             // must have the same type as the arg
                             has_aggregate = true;
                             let func = match agg.argument(kw::FUNC) {
-                                Some(s::Value::Enum(func) | s::Value::String(func)) => func,
+                                Some(s::Value::String(func)) => func,
                                 Some(v) => {
                                     errors.push(Err::AggregationInvalidFn(
                                         agg_type.name.to_owned(),
@@ -2575,6 +2575,17 @@ mod validations {
                                     continue;
                                 }
                             };
+                            match agg.argument(kw::CUMULATIVE) {
+                                Some(s::Value::Boolean(_)) | None => { /* ok */ }
+                                Some(_) => {
+                                    errors.push(Err::AggregationInvalidCumulative(
+                                        agg_type.name.to_owned(),
+                                        field.name.to_owned(),
+                                    ));
+                                    continue;
+                                }
+                            };
+
                             let arg = match agg.argument(kw::ARG) {
                                 Some(s::Value::String(arg)) => arg,
                                 Some(_) => {
@@ -2599,17 +2610,6 @@ mod validations {
                                     }
                                 }
                             };
-                            match agg.argument(kw::CUMULATIVE) {
-                                Some(s::Value::Boolean(_)) | None => { /* ok */ }
-                                Some(_) => {
-                                    errors.push(Err::AggregationInvalidCumulative(
-                                        agg_type.name.to_owned(),
-                                        field.name.to_owned(),
-                                    ));
-                                    continue;
-                                }
-                            };
-
                             let is_first_last =
                                 matches!(func, AggregateFn::First | AggregateFn::Last);
 
@@ -2840,6 +2840,53 @@ mod validations {
 
             let res = validate(&parse(ROOT_SCHEMA));
             assert_eq!(Ok(()), res);
+        }
+
+        #[test]
+        fn aggregate_directive_rejects_unsupported_forms() {
+            fn schema(directive: &str) -> String {
+                format!(
+                    "type Data @entity(timeseries: true) {{
+                        id: Int8!
+                        timestamp: Timestamp!
+                        price: BigDecimal!
+                    }}
+                    type Stats @aggregation(intervals: [\"hour\"], source: \"Data\") {{
+                        id: Int8!
+                        timestamp: Timestamp!
+                        value: BigDecimal! {directive}
+                    }}"
+                )
+            }
+
+            // An unquoted enum for `fn` used to pass validation and then
+            // panic in `Aggregate::new`
+            let res = validate(&parse(&schema("@aggregate(fn: sum, arg: \"price\")")));
+            let errs = res.unwrap_err();
+            assert_eq!(1, errs.len());
+            assert!(matches!(
+                &errs[0],
+                SchemaValidationError::AggregationInvalidFn(..)
+            ));
+
+            // A non-boolean `cumulative` on a function without an `arg`
+            // used to skip the `cumulative` check
+            let res = validate(&parse(&schema("@aggregate(fn: \"count\", cumulative: 5)")));
+            let errs = res.unwrap_err();
+            assert_eq!(1, errs.len());
+            assert!(matches!(
+                &errs[0],
+                SchemaValidationError::AggregationInvalidCumulative(..)
+            ));
+
+            // Valid forms keep validating
+            for ok in [
+                "@aggregate(fn: \"sum\", arg: \"price\")",
+                "@aggregate(fn: \"count\")",
+                "@aggregate(fn: \"count\", cumulative: true)",
+            ] {
+                assert_eq!(Ok(()), validate(&parse(&schema(ok))), "{ok}");
+            }
         }
 
         #[test]
