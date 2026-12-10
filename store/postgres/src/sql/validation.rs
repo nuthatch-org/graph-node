@@ -23,6 +23,10 @@ pub enum Error {
     MultiStatementUnSupported,
     #[error("Only SELECT query is supported.")]
     NotSelectQuery,
+    #[error("TABLE is not supported, use SELECT * FROM instead.")]
+    TableCommandUnsupported,
+    #[error("Unsupported FROM item {0}")]
+    UnsupportedTableFactor(String),
     #[error("Unknown table {0}")]
     UnknownTable(String),
     #[error("Unknown aggregation interval `{1}` for table {0}")]
@@ -145,6 +149,25 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// The operands of `UNION` and friends are not queries of their own, so
+    /// `pre_visit_query` has to walk down to them
+    fn validate_query_body(body: &SetExpr) -> ControlFlow<Error> {
+        match body {
+            SetExpr::Select(_) | SetExpr::Query(_) | SetExpr::Values(_) => {
+                ControlFlow::Continue(())
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                Self::validate_query_body(left)?;
+                Self::validate_query_body(right)
+            }
+            // The AST drops identifier quoting here, so the name can't be checked reliably
+            SetExpr::Table(_) => ControlFlow::Break(Error::TableCommandUnsupported),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
+                ControlFlow::Break(Error::NotSelectQuery)
+            }
+        }
+    }
+
     pub fn validate_statements(&mut self, statements: &mut Vec<Statement>) -> Result<(), Error> {
         self.ctes.clear();
 
@@ -240,15 +263,7 @@ impl VisitorMut for Validator<'_> {
             self.ctes.add_ctes(&with.cte_tables)?;
         }
 
-        match *query.body {
-            SetExpr::Select(_) | SetExpr::Query(_) => { /* permitted */ }
-            SetExpr::SetOperation { .. } => { /* permitted */ }
-            SetExpr::Table(_) => { /* permitted */ }
-            SetExpr::Values(_) => { /* permitted */ }
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
-                return ControlFlow::Break(Error::NotSelectQuery);
-            }
-        }
+        Self::validate_query_body(&query.body)?;
 
         self.validate_limit_offset(query)
     }
@@ -276,6 +291,27 @@ impl VisitorMut for Validator<'_> {
                     span: _,
                 }))) => Some(s.clone()),
                 _ => None,
+            }
+        }
+
+        // No catch-all: a new variant has to be vetted before it is accepted
+        match table_factor {
+            TableFactor::Table { .. } => { /* checked and rewritten below */ }
+            // Their contents are visited on their own
+            TableFactor::Derived { .. }
+            | TableFactor::NestedJoin { .. }
+            | TableFactor::UNNEST { .. } => return ControlFlow::Continue(()),
+            // `LATERAL fn(..)` is not an `Expr::Function`
+            TableFactor::Function { name, .. } => return self.validate_function_name(name),
+            TableFactor::TableFunction { .. }
+            | TableFactor::JsonTable { .. }
+            | TableFactor::OpenJsonTable { .. }
+            | TableFactor::Pivot { .. }
+            | TableFactor::Unpivot { .. }
+            | TableFactor::MatchRecognize { .. }
+            | TableFactor::XmlTable { .. }
+            | TableFactor::SemanticView { .. } => {
+                return ControlFlow::Break(Error::UnsupportedTableFactor(table_factor.to_string()));
             }
         }
 
@@ -402,5 +438,80 @@ impl VisitorMut for Validator<'_> {
             return self.validate_function_name(&function.name);
         }
         ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::Arc;
+
+    use graph::prelude::BLOCK_NUMBER_MAX;
+
+    use crate::sql::{Parser, test::make_layout};
+
+    const SCHEMA: &str = "type Token @entity { id: ID!, symbol: String! }";
+
+    fn validate(sql: &str) -> Result<String, String> {
+        Parser::new(Arc::new(make_layout(SCHEMA)), BLOCK_NUMBER_MAX)
+            .parse_and_validate(sql)
+            .map_err(|e| e.to_string())
+    }
+
+    #[track_caller]
+    fn assert_rejected(sql: &str, reason: &str) {
+        match validate(sql) {
+            Ok(out) => panic!("accepted `{sql}` as `{out}`"),
+            Err(e) => assert!(e.contains(reason), "`{sql}`: unexpected error {e}"),
+        }
+    }
+
+    #[test]
+    fn table_command_is_rejected() {
+        for sql in [
+            "select * from (TABLE other.secret) as t",
+            "with t as (TABLE other.secret) select * from t",
+            "select id from token union TABLE other.secret",
+        ] {
+            assert_rejected(sql, "TABLE is not supported");
+        }
+    }
+
+    #[test]
+    fn lateral_functions_are_checked() {
+        for sql in [
+            "select * from token, lateral pg_sleep(1) as s",
+            "select * from token cross join lateral pg_sleep(1) as s",
+            "select * from (token cross join lateral pg_sleep(1) as s)",
+        ] {
+            assert_rejected(sql, "Unknown or unsupported function pg_sleep");
+        }
+    }
+
+    #[test]
+    fn allowed_table_factors_still_pass() {
+        let token =
+            r#"(SELECT "id", "symbol" FROM "sgd0815"."token" WHERE block_range @> 2147483647)"#;
+        for (sql, expected) in [
+            (
+                "select * from token, lateral generate_series(1, 2) as g",
+                format!("SELECT * FROM {token} AS token, LATERAL generate_series(1, 2) AS g"),
+            ),
+            (
+                "select * from token, unnest(array[1]) as u",
+                format!("SELECT * FROM {token} AS token, UNNEST(ARRAY[1]) AS u"),
+            ),
+            (
+                "select * from (token as a cross join token as b)",
+                format!("SELECT * FROM ({token} AS a CROSS JOIN {token} AS b)"),
+            ),
+            (
+                "with t as (select id from token) select * from t union select * from t",
+                format!(
+                    "WITH t AS (SELECT id FROM {token} AS token) SELECT * FROM t UNION SELECT * FROM t"
+                ),
+            ),
+        ] {
+            assert_eq!(validate(sql), Ok(expected), "{sql}");
+        }
     }
 }
