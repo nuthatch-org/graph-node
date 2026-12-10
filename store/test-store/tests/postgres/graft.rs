@@ -433,6 +433,37 @@ fn graft() {
     })
 }
 
+#[test]
+fn truncate_refuses_grafted_deployment() {
+    run_test(|store, _| async move {
+        let subgraph_id = DeploymentHash::new("grafted_truncate").unwrap();
+        let deployment = create_grafted_subgraph(
+            &subgraph_id,
+            GRAFT_GQL,
+            TEST_SUBGRAPH_ID.as_str(),
+            BLOCKS[1].clone(),
+        )
+        .await
+        .expect("can create grafted subgraph");
+
+        transact_and_wait(&store, &deployment, BLOCKS[2].clone(), vec![])
+            .await
+            .unwrap();
+
+        let err = store
+            .truncate(deployment.id.into(), BLOCKS[1].clone())
+            .await
+            .expect_err("truncating a grafted deployment is refused");
+        assert!(err.to_string().contains("Can not truncate subgraph"));
+
+        // The data copied from the graft base is still there
+        let (_, ids) = find_entities(store.as_ref(), &deployment).await;
+        let ids_str = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(vec!["3", "1", "2"], ids_str);
+        Ok(())
+    })
+}
+
 async fn other_shard(
     store: &DieselSubgraphStore,
     src: &DeploymentLocator,

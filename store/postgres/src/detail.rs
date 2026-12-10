@@ -65,6 +65,13 @@ pub struct DeploymentDetail {
     pub entity_count: usize,
 }
 
+impl DeploymentDetail {
+    /// Whether the deployment was grafted onto another deployment
+    pub fn is_grafted(&self) -> bool {
+        self.graft_base.is_some()
+    }
+}
+
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = subgraph_deployment)]
 struct Deployment {

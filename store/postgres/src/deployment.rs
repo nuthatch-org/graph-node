@@ -598,26 +598,41 @@ pub async fn revert_block_ptr(
     site: &Site,
     ptr: BlockPtr,
     firehose_cursor: &FirehoseCursor,
+    truncate: bool,
 ) -> Result<(), StoreError> {
     use deployment as d;
     use head as h;
 
-    // Intention is to revert to a block lower than the reorg threshold, on the other
-    // hand the earliest we can possibly go is genesys block, so go to genesys even
-    // if it's within the reorg threshold.
-    let earliest_block = i32::max(ptr.number - ENV_VARS.reorg_threshold(), 0);
-    let affected_rows = update(
-        d::table
-            .filter(d::id.eq(site.id))
-            .filter(d::earliest_block_number.le(earliest_block)),
-    )
-    .set((
-        d::reorg_count.eq(d::reorg_count + 1),
-        d::current_reorg_depth.eq(d::current_reorg_depth + 1),
-        d::max_reorg_depth.eq(sql("greatest(current_reorg_depth + 1, max_reorg_depth)")),
-    ))
-    .execute(conn)
-    .await?;
+    let affected_rows = if truncate {
+        // A truncate drops all history, so there is nothing for the reorg
+        // threshold to protect, and the deployment starts over at `ptr`.
+        update(d::table.filter(d::id.eq(site.id)))
+            .set((
+                d::reorg_count.eq(d::reorg_count + 1),
+                d::current_reorg_depth.eq(d::current_reorg_depth + 1),
+                d::max_reorg_depth.eq(sql("greatest(current_reorg_depth + 1, max_reorg_depth)")),
+                d::earliest_block_number.eq(ptr.number),
+            ))
+            .execute(conn)
+            .await?
+    } else {
+        // Intention is to revert to a block lower than the reorg threshold, on the other
+        // hand the earliest we can possibly go is genesys block, so go to genesys even
+        // if it's within the reorg threshold.
+        let earliest_block = i32::max(ptr.number - ENV_VARS.reorg_threshold(), 0);
+        update(
+            d::table
+                .filter(d::id.eq(site.id))
+                .filter(d::earliest_block_number.le(earliest_block)),
+        )
+        .set((
+            d::reorg_count.eq(d::reorg_count + 1),
+            d::current_reorg_depth.eq(d::current_reorg_depth + 1),
+            d::max_reorg_depth.eq(sql("greatest(current_reorg_depth + 1, max_reorg_depth)")),
+        ))
+        .execute(conn)
+        .await?
+    };
 
     update(h::table.filter(h::id.eq(site.id)))
         .set((

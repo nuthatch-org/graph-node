@@ -1384,7 +1384,8 @@ impl DeploymentStore {
                 // The revert functions want the number of the first block that we need to get rid of
                 let block = block_ptr_to.number + 1;
 
-                deployment::revert_block_ptr(conn, &site, block_ptr_to, firehose_cursor).await?;
+                deployment::revert_block_ptr(conn, &site, block_ptr_to, firehose_cursor, truncate)
+                    .await?;
 
                 // Revert the data
                 let layout = self.layout(conn, site.clone()).await?;
@@ -1417,6 +1418,20 @@ impl DeploymentStore {
         block_ptr_to: BlockPtr,
     ) -> Result<(), StoreError> {
         let mut conn = self.pool.get_permitted().await?;
+
+        // Truncating drops the data copied from the graft base, and the
+        // copy never re-runs once the head is set
+        let info = self
+            .subgraph_info_with_conn(&mut conn, site.cheap_clone())
+            .await?;
+        if let Some(graft_block) = info.graft_block {
+            return Err(internal_error!(
+                "Can not truncate subgraph `{}` as it was grafted at block {} \
+                        and truncating would discard the grafted data",
+                site.deployment.clone(),
+                graft_block
+            ));
+        }
 
         let block_ptr_from = Self::block_ptr_with_conn(&mut conn, site.cheap_clone()).await?;
 

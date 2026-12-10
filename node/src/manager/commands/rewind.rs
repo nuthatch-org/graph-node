@@ -5,7 +5,7 @@ use std::{collections::HashSet, convert::TryFrom};
 
 use crate::manager::commands::assign::pause_or_resume;
 use crate::manager::deployment::DeploymentSearch;
-use graph::anyhow::bail;
+use graph::anyhow::{Result, bail};
 use graph::components::store::{BlockStore as _, ChainStore as _, DeploymentLocator};
 use graph::env::ENV_VARS;
 use graph::prelude::{BlockNumber, BlockPtr, anyhow};
@@ -61,6 +61,45 @@ async fn block_ptr(
         );
     }
     Ok(block_ptr_to)
+}
+
+/// What the safety checks need to know about one deployment
+struct RewindCandidate {
+    name: String,
+    earliest_block_number: BlockNumber,
+    grafted: bool,
+}
+
+/// Check that every deployment can be rewound (or, if `to` is `None`,
+/// truncated to its start block). This has to run before anything is paused
+/// or modified so that a refusal leaves all deployments untouched.
+///
+/// `to` is `None` for `--start-block`, which truncates all history rather
+/// than reverting to a block, so the reorg threshold does not apply. A
+/// truncate would however discard the data copied from a graft base, so it
+/// is refused for grafted deployments.
+fn check_rewind_safety(
+    to: Option<BlockNumber>,
+    candidates: &[RewindCandidate],
+    threshold: BlockNumber,
+) -> Result<()> {
+    for c in candidates {
+        match to {
+            None if c.grafted => bail!(
+                "Can not truncate deployment {} as it is grafted, and truncating would discard the grafted data",
+                c.name
+            ),
+            Some(to) if to < c.earliest_block_number + threshold => bail!(
+                "The block number {} is not safe to rewind to for deployment {}. The earliest block number of this deployment is {}. You can only safely rewind to block number {}",
+                to,
+                c.name,
+                c.earliest_block_number,
+                c.earliest_block_number + threshold
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -125,25 +164,25 @@ pub async fn run(
     };
 
     println!("Checking if its safe to rewind deployments");
+    let mut candidates = Vec::new();
     for (_, locator) in &locators {
         let site = conn
             .locate_site(locator.clone())
             .await?
             .ok_or_else(|| anyhow!("failed to locate site for {locator}"))?;
         let deployment_store = subgraph_store.for_site(&site)?;
-        let deployment_details = deployment_store.deployment_details_for_id(locator).await?;
-        let block_number_to = block_ptr_to.as_ref().map(|b| b.number).unwrap_or(0);
-
-        if block_number_to < deployment_details.earliest_block_number + ENV_VARS.reorg_threshold() {
-            bail!(
-                "The block number {} is not safe to rewind to for deployment {}. The earliest block number of this deployment is {}. You can only safely rewind to block number {}",
-                block_ptr_to.as_ref().map(|b| b.number).unwrap_or(0),
-                locator,
-                deployment_details.earliest_block_number,
-                deployment_details.earliest_block_number + ENV_VARS.reorg_threshold()
-            );
-        }
+        let details = deployment_store.deployment_details_for_id(locator).await?;
+        candidates.push(RewindCandidate {
+            name: locator.to_string(),
+            earliest_block_number: details.earliest_block_number,
+            grafted: details.is_grafted(),
+        });
     }
+    check_rewind_safety(
+        block_ptr_to.as_ref().map(|b| b.number),
+        &candidates,
+        ENV_VARS.reorg_threshold(),
+    )?;
 
     println!("Pausing deployments");
     for (_, locator) in &locators {
@@ -196,4 +235,45 @@ pub async fn run(
         pause_or_resume(primary.clone(), sender, locator, false).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RewindCandidate, check_rewind_safety};
+
+    fn cand(name: &str, earliest: i32, grafted: bool) -> RewindCandidate {
+        RewindCandidate {
+            name: name.to_string(),
+            earliest_block_number: earliest,
+            grafted,
+        }
+    }
+
+    #[test]
+    fn rewind_inside_reorg_threshold_is_unsafe() {
+        let c = [cand("sgd1", 1_000, false)];
+        assert!(check_rewind_safety(Some(1_100), &c, 250).is_err());
+        assert!(check_rewind_safety(Some(1_250), &c, 250).is_ok());
+    }
+
+    #[test]
+    fn truncate_to_start_block_ignores_reorg_threshold() {
+        let c = [cand("sgd1", 5_000_000, false), cand("sgd2", 0, false)];
+        assert!(check_rewind_safety(None, &c, 250).is_ok());
+    }
+
+    /// `rewind --start-block` over several deployments, one of them grafted,
+    /// must be refused by the check that runs before anything is paused.
+    #[test]
+    fn truncate_refuses_when_any_deployment_is_grafted() {
+        let c = [
+            cand("sgd1", 0, false),
+            cand("sgd2", 0, true),
+            cand("sgd3", 0, false),
+        ];
+        let err = check_rewind_safety(None, &c, 250).unwrap_err();
+        assert!(err.to_string().contains("sgd2"), "{err}");
+        // A plain rewind of a grafted deployment is still fine
+        assert!(check_rewind_safety(Some(1_000), &c, 250).is_ok());
+    }
 }
