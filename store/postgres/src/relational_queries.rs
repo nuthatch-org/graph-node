@@ -1241,6 +1241,69 @@ impl<'a> QueryFragment<Pg> for QueryChild<'a> {
 
         let QueryChild {
             parent_column,
+            derived,
+            ..
+        } = self;
+
+        if !*derived && !parent_column.is_list() {
+            // Type D: i.id = c.child_id. A correlated `exists` makes
+            // PostgreSQL probe the child table once per parent row, which
+            // can be very slow when the parent table is large and the
+            // child filter is selective. Instead, resolve the matching
+            // child ids once with an uncorrelated subquery and compare the
+            // reference against that array. The subquery is capped at
+            // `BOUNDED_CHILD_IDS + 1` rows; if it hits the cap we do not
+            // know the full set of matching children and fall back to the
+            // correlated `exists`, which gives the same result.
+            //
+            // case when array_length({ids}, 1) <= N
+            //      then coalesce(parent.ref = any({ids}), false)
+            //      else exists(...) end
+            out.push_sql("case when array_length(");
+            self.walk_child_ids(out.reborrow())?;
+            out.push_sql(", 1) <= ");
+            out.push_sql(&BOUNDED_CHILD_IDS.to_string());
+            out.push_sql(" then coalesce(");
+            parent_column.walk_ast(out.reborrow())?;
+            out.push_sql(" = any(");
+            self.walk_child_ids(out.reborrow())?;
+            out.push_sql("), false) else ");
+            self.walk_exists(out.reborrow())?;
+            out.push_sql(" end");
+            return Ok(());
+        }
+
+        self.walk_exists(out)
+    }
+}
+
+/// The maximum number of matching child ids for which a child filter on a
+/// scalar reference is resolved through an id array rather than a
+/// correlated `exists`
+const BOUNDED_CHILD_IDS: usize = 64;
+
+impl<'a> QueryChild<'a> {
+    /// Generate `array(select c.id from <child> where <at_block> and
+    /// <filter> limit BOUNDED_CHILD_IDS + 1)`
+    fn walk_child_ids<'b>(&'b self, mut out: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        out.push_sql("array(select ");
+        self.child_column.walk_ast(out.reborrow())?;
+        out.push_sql(" from ");
+        self.child_from.walk_ast(out.reborrow())?;
+        out.push_sql(" where ");
+        self.at_block.walk_ast(out.reborrow())?;
+        out.push_sql(" and ");
+        self.child_filter.walk_ast(out.reborrow())?;
+        out.push_sql(" limit ");
+        out.push_sql(&(BOUNDED_CHILD_IDS + 1).to_string());
+        out.push_sql(")");
+        Ok(())
+    }
+
+    /// Generate the correlated `exists (select 1 from <child> where ...)`
+    fn walk_exists<'b>(&'b self, mut out: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        let QueryChild {
+            parent_column,
             child_from,
             child_column,
             child_filter,

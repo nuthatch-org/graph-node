@@ -259,3 +259,79 @@ fn default_immutable_insert_has_no_on_conflict_skip_duplicates() {
         sql
     );
 }
+
+fn child_filter_sql(derived: bool) -> String {
+    use graph::components::store::Child;
+
+    const SCHEMA: &str = "
+    type Round @entity {
+        id: ID!,
+        epoch: BigInt!,
+        bets: [Bet!]! @derivedFrom(field: \"round\")
+    }
+    type Bet @entity {
+        id: ID!,
+        round: Round!
+    }";
+    let layout = test_layout(SCHEMA);
+    let schema = &layout.input_schema;
+    let (parent, attr) = if derived {
+        ("Round", "round")
+    } else {
+        ("Bet", "round")
+    };
+    let child_type = if derived { "Bet" } else { "Round" };
+    let child_filter = if derived {
+        EntityFilter::Equal("id".to_string(), "b1".into())
+    } else {
+        EntityFilter::GreaterOrEqual("epoch".to_string(), graph::prelude::Value::BigInt(5.into()))
+    };
+    let filter = EntityFilter::Child(Child {
+        attr: attr.to_string(),
+        entity_type: schema.entity_type(child_type).unwrap(),
+        filter: Box::new(child_filter),
+        derived,
+    });
+    let table = layout
+        .table_for_entity(&schema.entity_type(parent).unwrap())
+        .unwrap()
+        .dsl_table();
+    let filter = Filter::main(&layout, table, &filter, Default::default()).unwrap();
+    debug_query::<Pg, _>(&filter).to_string()
+}
+
+/// A child filter on a scalar reference must resolve the matching child ids
+/// once (bounded) instead of only probing the child table per parent row
+#[test]
+fn scalar_child_filter_uses_bounded_id_lookup() {
+    let sql = child_filter_sql(false);
+    assert!(
+        sql.contains("= any(array(select"),
+        "Expected bounded id lookup in SQL, got: {}",
+        sql
+    );
+    assert!(
+        sql.contains("limit 65)"),
+        "Expected the id lookup to be capped at 65 rows, got: {}",
+        sql
+    );
+    assert!(
+        sql.contains("<= 64"),
+        "Expected a check for at most 64 ids, got: {}",
+        sql
+    );
+    // The correlated predicate remains as the fallback
+    assert!(
+        sql.contains("else exists (select 1 from"),
+        "Expected the correlated exists as fallback, got: {}",
+        sql
+    );
+}
+
+/// Child filters on derived fields keep the plain correlated `exists`
+#[test]
+fn derived_child_filter_is_unchanged() {
+    let sql = child_filter_sql(true);
+    assert!(sql.contains("exists (select 1 from"), "got: {}", sql);
+    assert!(!sql.contains("array(select"), "got: {}", sql);
+}
