@@ -1,0 +1,24 @@
+specVersion: 1.0.0
+schema:
+  file: ./schema.graphql
+dataSources:
+  - kind: ethereum
+    name: Token
+    network: localnet
+    source:
+      abi: Token
+      address: "@ADDRESS@"
+      startBlock: @START@
+      endBlock: @END@
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.9
+      language: wasm/assemblyscript
+      entities: [Account, Transfer, Stats]
+      abis:
+        - name: Token
+          file: ./Token.json
+      eventHandlers:
+        - event: Transfer(indexed address,indexed address,uint256)
+          handler: handleTransfer
+      file: ./mapping.ts
