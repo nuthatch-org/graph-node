@@ -4,6 +4,8 @@
 [![Docs](https://img.shields.io/badge/docs-graph--node-green.svg)](docs/)
 [![Subgraphs](https://img.shields.io/badge/docs-subgraphs-green.svg)](https://thegraph.com/docs/en/subgraphs/quick-start/)
 
+Built with [bloodrust](https://bloodrust.dev).
+
 ## Overview
 
 [The Graph](https://thegraph.com/) is a decentralized protocol that organizes and distributes blockchain data across the leading Web3 networks. A key component of The Graph's tech stack is Graph Node.
