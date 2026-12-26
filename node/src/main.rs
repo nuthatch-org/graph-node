@@ -6,10 +6,6 @@ use graph_node::{launcher, opt};
 
 git_testament!(TESTAMENT);
 
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 lazy_static! {
     pub static ref MAX_BLOCKING_THREADS: usize = std::env::var("GRAPH_MAX_BLOCKING_THREADS")
         .ok()
