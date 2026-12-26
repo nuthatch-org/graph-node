@@ -3,6 +3,28 @@
 Stock `master` (b87b4c0c3, `opt-level = 's'`) against the pass 1 build. Every
 number here is **measured** unless it says **inferred** or **guessed**.
 
+## Verdict: do not merge the build changes yet
+
+The bloodrust build **stalls intermittently**, and stock did not. In the
+`graph-node` logs of ten full-size runs per binary:
+
+| | Runs | Runs that stalled | Silent gaps over 0.5 s in a run |
+| --- | --- | --- | --- |
+| Stock | 10 | 0 | 1 to 5 |
+| bloodrust | 10 | 6 | stalled: 17, 42, 45, 70, 82, 235; others: 2 |
+
+A stalled run takes 73 s to more than 270 s where a normal one takes 23 to 30 s.
+In the cases where CPU time was recorded it mostly stayed normal (for example
+120 s wall, 37 s CPU), so the process was waiting. The gaps are 1 to 2 s, and the
+largest ones follow `Applying ... entity operation(s)` and end at the next
+`Scanned blocks`.
+
+Running bloodrust before stock did not remove it: that run had 235 gaps and hit
+a 300 s limit (the host load also rose to about 35 during it). The cause is
+**unknown**. **Guessed** suspects are jemalloc and thin LTO; the four changes
+have not been built separately. PoI output was identical in every run that
+finished.
+
 ## What changed
 
 | Setting | Stock | bloodrust |
@@ -50,6 +72,10 @@ limit after three pairs, and wall clock was not usable:
 | --- | --- | --- |
 | Wall clock (s) | 55.59, 72.17, 59.48 | 29.48, 129.72, 100.89 |
 | CPU (s) | 64.00, 67.35, 67.97 | 32.75, 51.65, 84.16 |
+
+The medians above include a stalled run and understate the problem. Do not quote
+the -27% without the verdict at the top. The last run on the committed head was
+stock 34.58 s and bloodrust 120.09 s (stalled).
 
 ## PoI oracle
 
@@ -118,7 +144,7 @@ build the largest callers were `parking_lot` condvar waits (25% of all samples),
 - Nothing on a real chain: no Base data, no real RPC latency, no reorgs, no
   dynamic data sources, `eth_call`s, block handlers, aggregations or grafting.
 - Which of the four changes gives the gain. They were not measured separately.
-- Timing on a quiet host. Three runs with one large outlier is a small sample.
+- The cause of the stalls, and whether they happen on a quiet host.
 - The higher RSS. One run peaked at 417 MiB against about 120 MiB for stock.
   **Guessed:** jemalloc keeping freed pages in per-thread arenas. Not tuned.
 - arm64 and macOS builds with jemalloc. Only x86_64 Linux was built. **Guessed**
