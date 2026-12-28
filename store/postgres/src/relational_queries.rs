@@ -4894,10 +4894,24 @@ impl<'a, Conn> RunQueryDsl<Conn> for FilterQuery<'a> {}
 pub struct ClampRangeQuery<'a> {
     table: &'a Table,
     entity_ids: &'a IdList,
+    blocks: Option<&'a [BlockNumber]>,
     br_column: BlockRangeColumn<'a>,
 }
 
 impl<'a> ClampRangeQuery<'a> {
+    pub fn for_blocks(
+        table: &'a Table,
+        ids: &'a IdList,
+        blocks: &'a [BlockNumber],
+    ) -> Result<Self, StoreError> {
+        assert_eq!(ids.len(), blocks.len());
+        let mut query = Self::new(table, ids, blocks[0])?;
+        if blocks.first() != blocks.last() {
+            query.blocks = Some(blocks);
+        }
+        Ok(query)
+    }
+
     pub fn new(
         table: &'a Table,
         entity_ids: &'a IdList,
@@ -4913,6 +4927,7 @@ impl<'a> ClampRangeQuery<'a> {
             Ok(Self {
                 table,
                 entity_ids,
+                blocks: None,
                 br_column,
             })
         }
@@ -4929,10 +4944,17 @@ impl<'a> QueryFragment<Pg> for ClampRangeQuery<'a> {
         out.push_sql("update ");
         out.push_sql(self.table.qualified_name.as_str());
         out.push_sql("\n   set ");
-        self.br_column.clamp(&mut out)?;
-        out.push_sql("\n where ");
-
-        id_is_in(self.entity_ids, &mut out)?;
+        if let Some(blocks) = self.blocks {
+            out.push_sql("block_range = int4range(lower(block_range), p.g$end) from unnest(");
+            self.entity_ids.push_bind_param(&mut out)?;
+            out.push_sql(", ");
+            out.push_bind_param::<Array<Integer>, _>(blocks)?;
+            out.push_sql(") as p(g$id, g$end) where id = p.g$id");
+        } else {
+            self.br_column.clamp(&mut out)?;
+            out.push_sql("\n where ");
+            id_is_in(self.entity_ids, &mut out)?;
+        }
         out.push_sql(" and (");
         self.br_column.latest(&mut out);
         out.push_sql(")");
