@@ -1052,23 +1052,19 @@ impl Layout {
         let mut count = 0;
         // RowGroup folds subsequent changes to an ID into pending writes.
         // Only its first change can clamp a persisted version.
-        let mut clamps = group
+        let clamps: Vec<_> = group
             .clamps_by_block()
-            .flat_map(|(block, rows)| rows.iter().map(move |row| (block, row.id())));
+            .flat_map(|(block, rows)| rows.iter().map(move |row| (block, row.id())))
+            .collect();
         let mut blocks = Vec::with_capacity(DELETE_OPERATION_CHUNK_SIZE);
-        loop {
+        for chunk in clamps.chunks(DELETE_OPERATION_CHUNK_SIZE) {
+            let block = chunk[0].0;
             blocks.clear();
+            blocks.extend(chunk.iter().map(|(block, _)| *block));
             let ids = IdList::try_from_iter(
                 group.entity_type.id_type()?,
-                clamps
-                    .by_ref()
-                    .take(DELETE_OPERATION_CHUNK_SIZE)
-                    .map(|(block, id)| {
-                        blocks.push(block);
-                        id.to_owned()
-                    }),
+                chunk.iter().map(|(_, id)| (*id).to_owned()),
             )?;
-            let Some(&block) = blocks.first() else { break };
             count += ClampRangeQuery::for_blocks(table, &ids, &blocks)?
                 .execute(conn)
                 .await
