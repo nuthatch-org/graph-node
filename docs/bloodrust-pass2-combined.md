@@ -130,3 +130,24 @@ All six runs matched on 7/7 checks.
 | Entity count | `d2241270d3b2a7924bc10d215333d03a` |
 | Head | `163339c1e533f6563cb32003c882dc4b` |
 | Error rows and ERRO lines | 0 |
+
+### Pass 1 versus Pass 2
+
+**Measured.** One-minute load average fell from 22.75 to 17.72.
+All six runs matched on 7/7 checks. Median wall time fell from 24.91 s
+to 20.20 s, but the third Pass 2 run took 60.13 s.
+
+| Build | Wall s | CPU s | Peak RSS KiB | Stalls |
+| --- | --- | --- | --- | ---: |
+| Pass 1 | 30.88, 24.72, 24.91 | 34.62, 28.02, 26.87 | 132676, 133540, 135328 | 0/3 |
+| Pass 2 | 20.06, 20.20, 60.13 | 22.75, 22.62, 62.48 | 134880, 135408, 132628 | 1/3 |
+
+| Check | Pass 1 and Pass 2 |
+| --- | --- |
+| Live PoI | `488da28b1d9158b76b9fcbe082b875b1` |
+| PoI version rows | `3acf6bcc3791c9f1712f37c6678963fe` |
+| PoI vids | `0f591c041f18aca62922eedcbb37cc94` |
+| Entities | `2bc172e651fee5bb3a77ea4de742c415` |
+| Entity count | `d2241270d3b2a7924bc10d215333d03a` |
+| Head | `56e4d90abc493f93708835f57c7c7137` |
+| Error rows and ERRO lines | 0 |
