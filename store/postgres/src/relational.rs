@@ -1050,26 +1050,32 @@ impl Layout {
 
         let _section = stopwatch.start_section("delete_modification_clamp_range_query");
         let mut count = 0;
-        for (block, rows) in group.clamps_by_block() {
-            let ids: Vec<_> = rows.iter().map(|eref| eref.id()).collect();
-            for chunk in ids.chunks(DELETE_OPERATION_CHUNK_SIZE) {
-                // FIXME: we clone all the ids here
-                let chunk = IdList::try_from_iter(
-                    group.entity_type.id_type()?,
-                    chunk.iter().map(|id| (*id).to_owned()),
-                )?;
-                count += ClampRangeQuery::new(table, &chunk, block)?
-                    .execute(conn)
-                    .await
-                    .map_err(|e| {
-                        StoreError::write_failure(
-                            e,
-                            group.entity_type.as_str(),
-                            block,
-                            chunk_details(&chunk),
-                        )
-                    })?
-            }
+        // RowGroup folds subsequent changes to an ID into pending writes.
+        // Only its first change can clamp a persisted version.
+        let clamps: Vec<_> = group
+            .clamps_by_block()
+            .flat_map(|(block, rows)| rows.iter().map(move |row| (block, row.id())))
+            .collect();
+        let mut blocks = Vec::with_capacity(DELETE_OPERATION_CHUNK_SIZE);
+        for chunk in clamps.chunks(DELETE_OPERATION_CHUNK_SIZE) {
+            let block = chunk[0].0;
+            blocks.clear();
+            blocks.extend(chunk.iter().map(|(block, _)| *block));
+            let ids = IdList::try_from_iter(
+                group.entity_type.id_type()?,
+                chunk.iter().map(|(_, id)| (*id).to_owned()),
+            )?;
+            count += ClampRangeQuery::for_blocks(table, &ids, &blocks)?
+                .execute(conn)
+                .await
+                .map_err(|e| {
+                    StoreError::write_failure(
+                        e,
+                        group.entity_type.as_str(),
+                        block,
+                        chunk_details(&ids),
+                    )
+                })?;
         }
         Ok(count)
     }
