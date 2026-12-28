@@ -126,6 +126,49 @@ impl std::fmt::Debug for MappingTrigger {
 
 #[async_trait]
 impl ToAscPtr for MappingTrigger {
+    fn native_event(&self) -> Option<graph_runtime_wasm::native_handlers::NativeEvent> {
+        use graph::abi::DynSolValue;
+        use graph::data::store::scalar::Bytes;
+        use graph::prelude::{BigInt, Value};
+        use graph_runtime_wasm::native_handlers::NativeEvent;
+        let Self::Log {
+            block,
+            transaction,
+            log,
+            params,
+            receipt: None,
+            calls,
+        } = self
+        else {
+            return None;
+        };
+        if !calls.is_empty() {
+            return None;
+        }
+        let event = EthereumEventData::new(block, transaction, log, params);
+        let params = params
+            .iter()
+            .map(|p| {
+                let value = match &p.value {
+                    DynSolValue::Address(a) => Value::Bytes(Bytes::from(*a)),
+                    DynSolValue::Uint(n, 256) => Value::BigInt(BigInt::from_unsigned_u256(n)),
+                    DynSolValue::FixedBytes(b, 32) => Value::Bytes(Bytes::from(b.as_slice())),
+                    _ => return None,
+                };
+                Some((p.name.clone(), value))
+            })
+            .collect::<Option<_>>()?;
+        Some(NativeEvent {
+            params,
+            transaction_hash: format!("{:#x}", event.transaction.hash()),
+            transaction_from: event.transaction.from().into(),
+            gas_price: BigInt::from(event.transaction.gas_price()),
+            block_number: event.block.number().try_into().ok()?,
+            block_timestamp: event.block.timestamp().try_into().ok()?,
+            log_index: event.log_index(),
+        })
+    }
+
     async fn to_asc_ptr<H: AscHeap>(
         self,
         heap: &mut H,

@@ -3,18 +3,19 @@
 //! Entity operations go through `HostExports`, so native and WASM execution share
 //! schema checks, entity-cache behavior, metrics, and proof-of-indexing events.
 
-use std::{collections::HashMap, env, str::FromStr, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use graph::{
     blockchain::BlockTime,
     components::{store::GetScope, subgraph::SharedProofOfIndexing},
     data::{store::Value, value::Word},
-    prelude::{BigInt, BlockState, Bytes, DeploymentHash, Entity, Logger},
-    runtime::gas::GasCounter,
-    slog,
+    prelude::{BigInt, BlockState, DeploymentHash, Entity, Logger},
+    prelude::{HostMetrics, StopwatchMetrics},
+    runtime::gas::{Gas, GasCounter},
 };
 
 use crate::host_exports::HostExports;
+use graph::data::store::scalar::Bytes;
 
 pub const TARGET_DEPLOYMENT: &str = "Qmbsc6XQWbiv4DfLVfaNciScqYLyDWUYjWzrFBbzzmRsMB";
 pub const ENV_VAR: &str = "GRAPH_NATIVE_HANDLERS";
@@ -64,15 +65,13 @@ impl NativeEvent {
     }
 }
 
-pub fn enabled(deployment: &DeploymentHash) -> bool {
-    let Ok(selection) = env::var(ENV_VAR) else {
-        return false;
-    };
-    selection.trim() == "1"
-        || selection
-            .split(',')
-            .map(str::trim)
-            .any(|selected| selected == deployment.to_string())
+pub(crate) fn enabled(deployment: &DeploymentHash, selection: Option<&str>) -> bool {
+    deployment.as_str() == TARGET_DEPLOYMENT
+        && selection.is_some_and(|s| {
+            s.split(',')
+                .map(str::trim)
+                .any(|v| matches!(v, "1" | TARGET_DEPLOYMENT))
+        })
 }
 
 pub fn supports(handler: &str) -> bool {
@@ -87,7 +86,7 @@ pub fn supports(handler: &str) -> bool {
 
 fn position_id(token_id: &BigInt) -> String {
     let (sign, bytes) = token_id.to_bytes_be();
-    if sign == graph::prelude::BigIntSign::Minus || bytes.is_empty() {
+    if sign != graph::prelude::BigIntSign::Plus {
         return "0x0".to_string();
     }
     format!("0x{}", hex::encode(bytes).trim_start_matches('0'))
@@ -106,19 +105,14 @@ struct Context<'a> {
     state: &'a mut BlockState,
     poi: &'a SharedProofOfIndexing,
     block_time: BlockTime,
+    stopwatch: &'a StopwatchMetrics,
     gas: GasCounter,
 }
 
 impl Context<'_> {
     async fn get(&mut self, entity_type: &str, id: &str) -> anyhow::Result<Option<Arc<Entity>>> {
         self.exports
-            .store_get(
-                self.state,
-                entity_type.to_string(),
-                id.to_string(),
-                &self.gas,
-                GetScope::Store,
-            )
+            .store_get(self.state, entity_type, id, &self.gas, GetScope::Store)
             .await
     }
 
@@ -137,19 +131,15 @@ impl Context<'_> {
                 entity_type.to_string(),
                 id.to_string(),
                 data,
-                &self.exports_stopwatch(),
+                self.stopwatch,
                 &self.gas,
             )
             .await?;
         Ok(())
     }
 
-    fn exports_stopwatch(&self) -> graph::prelude::StopwatchMetrics {
-        // Replaced by the caller's host stopwatch in `process`.
-        self.exports.native_stopwatch()
-    }
-
     async fn load_transaction(&mut self, event: &NativeEvent) -> anyhow::Result<()> {
+        self.get("Transaction", &event.transaction_hash).await?;
         self.set(
             "Transaction",
             &event.transaction_hash,
@@ -169,24 +159,21 @@ impl Context<'_> {
 }
 
 pub async fn process(
-    exports: &HostExports,
-    logger: &Logger,
-    mut state: BlockState,
-    poi: SharedProofOfIndexing,
+    mapping: crate::MappingContext,
     handler: &str,
     event: NativeEvent,
-    block_time: BlockTime,
-    gas_metrics: graph::prelude::GasMetrics,
-) -> Result<BlockState, graph::components::subgraph::MappingError> {
+    metrics: &HostMetrics,
+) -> Result<(BlockState, Gas), graph::components::subgraph::MappingError> {
+    let mut state = mapping.state;
     state.enter_handler();
-    let gas = GasCounter::new(gas_metrics);
     let mut ctx = Context {
-        exports,
-        logger,
+        exports: &mapping.host_exports,
+        logger: &mapping.logger,
         state: &mut state,
-        poi: &poi,
-        block_time,
-        gas,
+        poi: &mapping.proof_of_indexing,
+        block_time: mapping.timestamp,
+        stopwatch: &metrics.stopwatch,
+        gas: GasCounter::new(metrics.gas_metrics.clone()),
     };
     let result = match handler {
         "handleTransfer" => transfer(&mut ctx, &event).await,
@@ -196,8 +183,9 @@ pub async fn process(
         _ => Err(anyhow::anyhow!("unsupported native handler `{handler}`")),
     };
     result.map_err(graph::components::subgraph::MappingError::Unknown)?;
+    let gas = ctx.gas.get();
     state.exit_handler();
-    Ok(state)
+    Ok((state, gas))
 }
 
 async fn transfer(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<()> {
@@ -214,11 +202,11 @@ async fn transfer(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<
         None => fields([
             ("id", Value::String(position_id.clone())),
             ("tokenId", Value::BigInt(token_id.clone())),
-            ("origin", Value::Bytes(event.transaction_from.clone())),
+            ("origin", Value::String(event.transaction_from.to_string())),
             ("createdAtTimestamp", Value::BigInt(event.timestamp())),
         ]),
     };
-    position.insert(Word::from("owner"), Value::Bytes(to.clone()));
+    position.insert(Word::from("owner"), Value::String(to.to_string()));
     ctx.load_transaction(event).await?;
     ctx.set("Position", &position_id, position).await?;
     ctx.set(
@@ -227,9 +215,9 @@ async fn transfer(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<
         fields([
             ("id", Value::String(event.event_id())),
             ("tokenId", Value::BigInt(token_id)),
-            ("from", Value::Bytes(from)),
-            ("to", Value::Bytes(to)),
-            ("origin", Value::Bytes(event.transaction_from.clone())),
+            ("from", Value::String(from.to_string())),
+            ("to", Value::String(to.to_string())),
+            ("origin", Value::String(event.transaction_from.to_string())),
             ("transaction", Value::String(event.transaction_hash.clone())),
             ("logIndex", Value::BigInt(BigInt::from(event.log_index))),
             ("timestamp", Value::BigInt(event.timestamp())),
@@ -258,8 +246,8 @@ async fn subscription(
         fields([
             ("id", Value::String(event.event_id())),
             ("tokenId", Value::BigInt(token_id.clone())),
-            ("address", Value::Bytes(subscriber)),
-            ("origin", Value::Bytes(event.transaction_from.clone())),
+            ("address", Value::String(subscriber.to_string())),
+            ("origin", Value::String(event.transaction_from.to_string())),
             ("transaction", Value::String(event.transaction_hash.clone())),
             ("logIndex", Value::BigInt(BigInt::from(event.log_index))),
             ("timestamp", Value::BigInt(event.timestamp())),
@@ -275,7 +263,7 @@ async fn arrakis(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<(
         "ArrakisHook",
         &hook,
         fields([
-            ("id", Value::String(hook)),
+            ("id", Value::String(hook.clone())),
             ("module", event.param("module")?.clone()),
             ("salt", event.param("salt")?.clone()),
             ("createdAtTimestamp", Value::BigInt(event.timestamp())),
@@ -291,19 +279,20 @@ async fn arrakis(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
     fn opt_in_is_exact_and_off_by_default() {
         let deployment = DeploymentHash::new(TARGET_DEPLOYMENT).unwrap();
-        unsafe { env::remove_var(ENV_VAR) };
-        assert!(!enabled(&deployment));
-        unsafe { env::set_var(ENV_VAR, "QmOther") };
-        assert!(!enabled(&deployment));
-        unsafe { env::set_var(ENV_VAR, format!("QmOther,{TARGET_DEPLOYMENT}")) };
-        assert!(enabled(&deployment));
-        unsafe { env::set_var(ENV_VAR, "1") };
-        assert!(enabled(&deployment));
-        unsafe { env::remove_var(ENV_VAR) };
+        assert!(!enabled(&deployment, None));
+        assert!(!enabled(&deployment, Some("0")));
+        assert!(!enabled(&deployment, Some("QmOther")));
+        assert!(enabled(&deployment, Some(TARGET_DEPLOYMENT)));
+        assert!(enabled(&deployment, Some("1")));
+        assert!(!enabled(
+            &DeploymentHash::new("QmOther").unwrap(),
+            Some("1")
+        ));
     }
 
     #[test]
