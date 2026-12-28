@@ -259,3 +259,27 @@ fn default_immutable_insert_has_no_on_conflict_skip_duplicates() {
         sql
     );
 }
+
+#[test]
+fn clamp_pairs_end_blocks_with_ids() {
+    use crate::relational_queries::ClampRangeQuery;
+    use graph::data::store::IdList;
+
+    let layout = test_layout("type Thing @entity(immutable: false) { id: Int8! }");
+    let table = layout.table("thing").unwrap();
+    let ids = IdList::Int8(vec![20, 10]);
+    let query = ClampRangeQuery::for_blocks(table, &ids, &[7, 9]).unwrap();
+    let sql = debug_query::<Pg, _>(&query).to_string();
+    assert!(
+        sql.contains("from unnest($1, $2) as p(g$id, g$end) where id = p.g$id"),
+        "{sql}"
+    );
+    assert!(sql.ends_with("-- binds: [[20, 10], [7, 9]]"), "{sql}");
+
+    let single = ClampRangeQuery::for_blocks(table, &ids, &[7, 7]).unwrap();
+    let original = ClampRangeQuery::new(table, &ids, 7).unwrap();
+    assert_eq!(
+        debug_query::<Pg, _>(&single).to_string(),
+        debug_query::<Pg, _>(&original).to_string()
+    );
+}
