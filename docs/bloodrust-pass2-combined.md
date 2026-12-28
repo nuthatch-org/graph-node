@@ -43,7 +43,8 @@ proof() {
 }
 stock=$(proof "$STOCK")
 candidate=$(proof "$CANARY")
-test "$stock" = "$candidate" && echo 'PoI match'
+test "$stock" = "$candidate" || { echo "PoI mismatch" >&2; exit 1; }
+echo "PoI match"
 ```
 
 For a temporary timing sample, run the following and wait for enough
@@ -70,3 +71,13 @@ Measured in the earlier Stream 2 experiment (d5a02c7de), median Account
 clamp calls fell from 3,415 to 14 and median server execution time fell
 from 1,560 to 702 ms before network latency. That experiment used a
 shared host. It does not measure the combined binary.
+
+## Stage timing smoke test
+
+**Measured.** A separate 1,200-block run with
+`GRAPH_STAGE_TIMING_BLOCKS=1000` passed 7/7 checks with zero ERRO lines
+and zero subgraph errors. The contract did not require an eth_call.
+
+```text
+Dec 28 23:28:15.262 INFO Stage timing, poi: 19.20ms (0.20%), store_write: 1484.96ms (15.70%), entity_cache: 186.28ms (1.97%), eth_call: 0.00ms (0.00%), store_read: 1283.33ms (13.57%), wasm: 6200.14ms (65.55%), triggers: 240.90ms (2.55%), triggers_per_sec: 2114.38, blocks_per_sec: 105.72, wall_ms: 9459, blocks: 2..1001, deployment_id: 1, runner_index: 0, sgd: 1, subgraph_id: QmTJQBWeaTnkVcopLiaMWdD4s8NqQybDtwGYQo7YDSfsmZ, component: SubgraphInstanceManager
+```
