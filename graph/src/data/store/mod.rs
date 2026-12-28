@@ -1054,6 +1054,24 @@ impl Entity {
         self.0.retain(|_, value| !value.is_null())
     }
 
+    /// Apply `update` on top of `self`: fields present in `update` override
+    /// the value in `self`, fields only in `self` are kept, and `Null` values
+    /// in `update` remove the field. Same result as cloning `self` and
+    /// calling `merge_remove_null_fields(update)`, but the update is cloned
+    /// only once and fields present in both entities are copied once.
+    pub fn apply_update(&self, update: &Entity) -> Result<Entity, InternError> {
+        let mut result = update.clone();
+        result.remove_null_fields();
+        for (key, value) in self.0.iter() {
+            // A key in the update, including one whose value is Null, wins
+            // over the value in `self`.
+            if update.0.get(key).is_none() {
+                result.0.insert(key, value.clone())?;
+            }
+        }
+        Ok(result)
+    }
+
     /// Add the key/value pairs from `iter` to this entity. This is the same
     /// as an implementation of `std::iter::Extend` would be, except that
     /// this operation is fallible because one of the keys from the iterator
@@ -1432,4 +1450,36 @@ fn merge_remove_null_fields_detects_real_change() {
     assert!(changed, "data change must be detected");
     assert_eq!(current.get("name"), Some(&Value::String("bob".to_string())));
     assert_eq!(current.vid(), 99i64);
+}
+
+#[test]
+fn apply_update_matches_merge_remove_null_fields() {
+    use crate::schema::InputSchema;
+    let schema = InputSchema::raw(
+        "type Thing @entity {id: ID!, name: String, note: String}",
+        "test",
+    );
+
+    let base = entity! { schema => id: "1", name: "alice", note: "old", vid: 3i64 };
+
+    // Full update with a null field and a new VID.
+    let update = entity! { schema => id: "1", name: "bob", note: Value::Null, vid: 9i64 };
+    let mut expected = base.clone();
+    expected.merge_remove_null_fields(update.clone()).unwrap();
+    let actual = base.apply_update(&update).unwrap();
+    assert_eq!(actual.get("id"), expected.get("id"));
+    assert_eq!(actual.get("name"), expected.get("name"));
+    assert_eq!(actual.get("note"), expected.get("note"));
+    assert_eq!(actual.get("note"), None);
+    assert_eq!(actual.vid(), expected.vid());
+    assert_eq!(actual.vid(), 9i64);
+
+    // Partial update keeps base fields that are missing from the update.
+    let partial = entity! { schema => id: "1", name: "carol", vid: 11i64 };
+    let mut expected = base.clone();
+    expected.merge_remove_null_fields(partial.clone()).unwrap();
+    let actual = base.apply_update(&partial).unwrap();
+    assert_eq!(actual.get("name"), expected.get("name"));
+    assert_eq!(actual.get("note"), Some(&Value::String("old".to_string())));
+    assert_eq!(actual.vid(), expected.vid());
 }

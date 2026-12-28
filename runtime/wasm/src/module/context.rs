@@ -158,13 +158,7 @@ impl WasmInstanceContext<'_> {
         let entity_type: String = asc_get(self, entity_ptr, gas)?;
         let id: String = asc_get(self, id_ptr, gas)?;
         let entity_option = host_exports
-            .store_get(
-                &mut self.as_mut().ctx.state,
-                entity_type.clone(),
-                id.clone(),
-                gas,
-                scope,
-            )
+            .store_get(&mut self.as_mut().ctx.state, &entity_type, &id, gas, scope)
             .await?;
 
         if self.as_ref().ctx.instrument {
