@@ -29,6 +29,18 @@ mod big_int {
 
     impl Display for BigInt {
         fn fmt(&self, f: &mut Formatter) -> Result<(), fmt::Error> {
+            use num_traits::ToPrimitive;
+
+            // Values that fit in i128/u128 format directly with the standard
+            // library, avoiding num_bigint's string conversion and allocation.
+            if let Some(v) = self.0.to_i128() {
+                return Display::fmt(&v, f);
+            }
+            if self.0.sign() != num_bigint::Sign::Minus {
+                if let Some(v) = self.0.to_u128() {
+                    return Display::fmt(&v, f);
+                }
+            }
             self.0.fmt(f)
         }
     }
@@ -70,6 +82,39 @@ mod big_int {
         }
 
         pub fn to_signed_bytes_le(&self) -> Vec<u8> {
+            use num_traits::ToPrimitive;
+
+            // Fast path for values that fit in 128 bits: produce the minimal
+            // two's complement little-endian representation directly with one
+            // exact-size allocation instead of going through BigUint's digit
+            // conversion and growth.
+            if let Some(v) = self.0.to_i128() {
+                let bytes = v.to_le_bytes();
+                let mut len = bytes.len();
+                if v < 0 {
+                    while len > 1 && bytes[len - 1] == 0xff && (bytes[len - 2] & 0x80) != 0 {
+                        len -= 1;
+                    }
+                } else {
+                    while len > 1 && bytes[len - 1] == 0x00 && (bytes[len - 2] & 0x80) == 0 {
+                        len -= 1;
+                    }
+                }
+                return bytes[..len].to_vec();
+            }
+            if self.0.sign() != num_bigint::Sign::Minus {
+                if let Some(v) = self.0.to_u128() {
+                    let bytes = v.to_le_bytes();
+                    let mut len = bytes.len();
+                    while len > 1 && bytes[len - 1] == 0 {
+                        len -= 1;
+                    }
+                    let extra = usize::from(bytes[len - 1] & 0x80 != 0);
+                    let mut out = vec![0u8; len + extra];
+                    out[..len].copy_from_slice(&bytes[..len]);
+                    return out;
+                }
+            }
             self.0.to_signed_bytes_le()
         }
 
@@ -79,6 +124,37 @@ mod big_int {
 
         pub(in super::super) fn inner(self) -> num_bigint::BigInt {
             self.0
+        }
+
+        /// Calls `f` with whether the value is negative and its canonical
+        /// little-endian magnitude bytes (with trailing zero bytes trimmed).
+        /// This matches `to_bytes_le()` as used by `AsInt`, but values whose
+        /// magnitude fits in 128 bits are encoded on the stack so hashing does
+        /// not allocate on the heap.
+        pub(super) fn with_stable_hash_parts<R>(&self, f: impl FnOnce(bool, &[u8]) -> R) -> R {
+            use num_traits::ToPrimitive;
+
+            let is_negative = self.0.sign() == num_bigint::Sign::Minus;
+            let magnitude = if is_negative {
+                self.0.to_i128().map(|v| v.unsigned_abs())
+            } else {
+                self.0.to_u128()
+            };
+            match magnitude {
+                Some(magnitude) => {
+                    let le = magnitude.to_le_bytes();
+                    let len = if magnitude == 0 {
+                        0
+                    } else {
+                        ((128 - magnitude.leading_zeros()) as usize + 7) / 8
+                    };
+                    f(is_negative, &le[..len])
+                }
+                None => {
+                    let (_, bytes) = self.0.to_bytes_le();
+                    f(is_negative, &bytes)
+                }
+            }
         }
     }
 }
@@ -90,21 +166,26 @@ impl stable_hash_legacy::StableHash for BigInt {
         sequence_number: H::Seq,
         state: &mut H,
     ) {
-        stable_hash_legacy::utils::AsInt {
-            is_negative: self.sign() == BigIntSign::Minus,
-            little_endian: &self.to_bytes_le().1,
-        }
-        .stable_hash(sequence_number, state)
+        self.with_stable_hash_parts(|is_negative, little_endian| {
+            stable_hash_legacy::utils::AsInt {
+                is_negative,
+                little_endian,
+            }
+            .stable_hash(sequence_number, state)
+        })
     }
 }
 
 impl StableHash for BigInt {
+    #[inline]
     fn stable_hash<H: stable_hash::StableHasher>(&self, field_address: H::Addr, state: &mut H) {
-        AsInt {
-            is_negative: self.sign() == BigIntSign::Minus,
-            little_endian: &self.to_bytes_le().1,
-        }
-        .stable_hash(field_address, state)
+        self.with_stable_hash_parts(|is_negative, little_endian| {
+            AsInt {
+                is_negative,
+                little_endian,
+            }
+            .stable_hash(field_address, state)
+        })
     }
 }
 
@@ -181,9 +262,19 @@ impl BigInt {
     }
 
     pub fn from_unsigned_u256(n: &U256) -> Self {
+        if *n <= U256::from(u64::MAX) {
+            return BigInt::from(n.to::<u64>());
+        }
+        if n.bit_len() <= 128 {
+            return BigInt::from(n.to::<u128>());
+        }
         let bytes: [u8; U256::BYTES] = n.to_le_bytes();
+        let len = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |last| last + 1);
         // Unwrap: 256 bits is much less than BigInt::MAX_BITS
-        BigInt::from_unsigned_bytes_le(&bytes).unwrap()
+        BigInt::from_unsigned_bytes_le(&bytes[..len]).unwrap()
     }
 
     pub fn from_i256(n: &I256) -> Self {
@@ -315,7 +406,7 @@ impl FromStr for BigInt {
 
 impl Serialize for BigInt {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_string().serialize(serializer)
+        serializer.collect_str(self)
     }
 }
 
@@ -503,5 +594,130 @@ mod test {
             -1,
             BigInt::from_signed_bytes_le(&(-1i32).to_le_bytes()).unwrap(),
         );
+    }
+
+    /// Reference implementation of the stable hash encoding: always goes
+    /// through `to_bytes_le()` and allocates.
+    struct RawBigInt<'a>(&'a BigInt);
+
+    impl stable_hash::StableHash for RawBigInt<'_> {
+        fn stable_hash<H: stable_hash::StableHasher>(&self, field_address: H::Addr, state: &mut H) {
+            stable_hash::StableHash::stable_hash(
+                &stable_hash::utils::AsInt {
+                    is_negative: self.0.sign() == super::BigIntSign::Minus,
+                    little_endian: &self.0.to_bytes_le().1,
+                },
+                field_address,
+                state,
+            );
+        }
+    }
+
+    impl stable_hash_legacy::StableHash for RawBigInt<'_> {
+        fn stable_hash<H: stable_hash_legacy::StableHasher>(
+            &self,
+            sequence_number: H::Seq,
+            state: &mut H,
+        ) {
+            stable_hash_legacy::prelude::StableHash::stable_hash(
+                &stable_hash_legacy::utils::AsInt {
+                    is_negative: self.0.sign() == super::BigIntSign::Minus,
+                    little_endian: &self.0.to_bytes_le().1,
+                },
+                sequence_number,
+                state,
+            );
+        }
+    }
+
+    fn bigint_test_values() -> Vec<BigInt> {
+        use std::str::FromStr;
+
+        let mut values = vec![
+            BigInt::from(0),
+            BigInt::from(1),
+            BigInt::from(-1),
+            BigInt::from(i64::MIN),
+            BigInt::from(i64::MAX),
+            BigInt::from(u64::MAX),
+            BigInt::from(i128::MIN),
+            BigInt::from(i128::MAX),
+            BigInt::from(u128::MAX),
+            BigInt::from_str("170141183460469231731687303715884105728").unwrap(), // 2^127
+            BigInt::from_str("-170141183460469231731687303715884105728").unwrap(),
+            BigInt::from_str("340282366920938463463374607431768211456").unwrap(), // 2^128
+            BigInt::from_str("-340282366920938463463374607431768211456").unwrap(),
+            BigInt::from_str("1606938044258990275541962092341162602522202993782792835301376")
+                .unwrap(), // 2^200
+            BigInt::from_str("-1606938044258990275541962092341162602522202993782792835301376")
+                .unwrap(),
+        ];
+        // Values whose magnitude has trailing zero bytes.
+        values.push(BigInt::from_unsigned_bytes_le(&[0, 0, 1]).unwrap());
+        values.push(BigInt::from_unsigned_bytes_le(&[0, 0, 0]).unwrap());
+        values.push(BigInt::from_unsigned_bytes_le(&[1, 0, 0, 0]).unwrap());
+        values
+    }
+
+    #[test]
+    fn big_int_stable_hash_fast_path_matches_reference() {
+        for value in bigint_test_values() {
+            let actual_fast = stable_hash::crypto_stable_hash(&value);
+            let expected_fast = stable_hash::crypto_stable_hash(&RawBigInt(&value));
+            assert_eq!(actual_fast, expected_fast, "fast hash mismatch for {value}");
+
+            let actual_legacy = super::super::test::crypto_stable_hash(&value);
+            let expected_legacy = super::super::test::crypto_stable_hash(&RawBigInt(&value));
+            assert_eq!(
+                actual_legacy, expected_legacy,
+                "legacy hash mismatch for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn big_int_display_matches_num_bigint() {
+        for value in bigint_test_values() {
+            let expected = value.to_bytes_le();
+            assert_eq!(value.sign(), expected.0);
+            let n = num_bigint::BigInt::from_bytes_le(expected.0, &expected.1);
+            assert_eq!(value.to_string(), n.to_string());
+            let serialized = serde_json::to_string(&value).unwrap();
+            assert_eq!(serialized, format!("\"{n}\""));
+        }
+    }
+
+    #[test]
+    fn big_int_to_signed_bytes_le_matches_num_bigint() {
+        for value in bigint_test_values() {
+            let (sign, magnitude) = value.to_bytes_le();
+            let n = num_bigint::BigInt::from_bytes_le(sign, &magnitude);
+            assert_eq!(
+                value.to_signed_bytes_le(),
+                n.to_signed_bytes_le(),
+                "signed bytes mismatch for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn big_int_from_unsigned_u256_matches_bytes_path() {
+        use crate::prelude::alloy::primitives::U256;
+
+        let cases = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + U256::from(1u64),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1u64),
+            U256::MAX,
+            U256::MAX - U256::from(1u64),
+            U256::from(1u64) << 200,
+        ];
+        for n in cases {
+            let expected = BigInt::from_unsigned_bytes_le(&n.to_le_bytes::<32>()).unwrap();
+            assert_eq!(BigInt::from_unsigned_u256(&n), expected);
+        }
     }
 }
