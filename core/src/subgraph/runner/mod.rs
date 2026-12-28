@@ -7,6 +7,7 @@ use crate::subgraph::error::{
     ProcessingErrorKind,
 };
 use crate::subgraph::inputs::IndexingInputs;
+use crate::subgraph::stage_timing::StageTiming;
 use crate::subgraph::state::IndexingState;
 use crate::subgraph::stream::new_block_stream;
 use anyhow::Context as _;
@@ -69,6 +70,7 @@ where
     inputs: Arc<IndexingInputs<C>>,
     logger: Logger,
     pub metrics: RunnerMetrics,
+    timing: Option<StageTiming>,
     cancel_handle: Option<CancelHandle>,
     /// The current state in the runner's state machine.
     /// This field drives the main loop of the runner.
@@ -98,6 +100,7 @@ where
     ) -> Self {
         Self {
             inputs: Arc::new(inputs),
+            timing: StageTiming::enabled(),
             ctx,
             state: IndexingState {
                 should_try_unfail_non_deterministic: true,
@@ -322,10 +325,18 @@ where
         &mut self,
         mut block_stream: Cancelable<Box<dyn BlockStream<C>>>,
     ) -> Result<RunnerState<C>, SubgraphRunnerError> {
+        let scan = self.timing.as_mut().map(|timing| {
+            let now = Instant::now();
+            timing.begin(now);
+            now
+        });
         let event = {
             let _section = self.metrics.stream.stopwatch.start_section("scan_blocks");
             block_stream.next().await
         };
+        if let (Some(timing), Some(start)) = (&mut self.timing, scan) {
+            timing.fetch_decode += start.elapsed();
+        }
 
         if self.is_canceled() {
             return self.cancel();
@@ -575,6 +586,8 @@ where
             self.state.skip_ptr_updates_timer = Instant::now();
         }
 
+        let number = block_ptr.number;
+        let triggers = block.trigger_count();
         let block_start = Instant::now();
 
         let action = {
@@ -583,6 +596,7 @@ where
             self.process_block(block, cursor).await
         };
 
+        let processed = action.is_ok();
         let action = self.handle_action(block_start, block_ptr, action).await?;
 
         self.update_deployment_synced_metric();
@@ -594,6 +608,10 @@ where
         self.metrics
             .subgraph
             .observe_block_processed(block_start.elapsed(), action.block_finished());
+
+        if processed && let Some(timing) = &mut self.timing {
+            timing.finish(&self.logger, &self.inputs.deployment.id, number, triggers);
+        }
 
         // Convert Action to RunnerState
         match action {
@@ -671,6 +689,7 @@ where
             return Err(ProcessingError::Canceled);
         }
 
+        let stage_start = self.timing.as_ref().map(|_| Instant::now());
         if let Some(proof_of_indexing) = proof_of_indexing.into_inner() {
             update_proof_of_indexing(
                 proof_of_indexing,
@@ -682,6 +701,11 @@ where
             .non_deterministic()?;
         }
 
+        if let (Some(timing), Some(start)) = (&mut self.timing, stage_start) {
+            timing.poi += start.elapsed();
+        }
+
+        let stage_start = self.timing.as_ref().map(|_| Instant::now());
         let section = self
             .metrics
             .host
@@ -696,6 +720,10 @@ where
             .await
             .classify()?;
         section.end();
+
+        if let (Some(timing), Some(start)) = (&mut self.timing, stage_start) {
+            timing.cache += start.elapsed();
+        }
 
         log_evict_stats(&self.logger, &evict_stats);
 
@@ -752,6 +780,7 @@ where
                 .non_deterministic()?;
         }
 
+        let stage_start = self.timing.as_ref().map(|_| Instant::now());
         self.inputs
             .store
             .transact_block_operations(
@@ -769,6 +798,10 @@ where
             .await
             .classify()
             .detail("Failed to transact block operations")?;
+
+        if let (Some(timing), Some(start)) = (&mut self.timing, stage_start) {
+            timing.write += start.elapsed();
+        }
 
         // For subgraphs with `nonFatalErrors` feature disabled, we consider
         // any error as fatal.
@@ -1105,7 +1138,11 @@ where
             .start_section(PROCESS_TRIGGERS_SECTION_NAME);
 
         // Stage 1: Match triggers to hosts and decode
+        let stage_start = self.timing.as_ref().map(|_| Instant::now());
         let runnables = self.match_triggers(&logger, &block, triggers).await;
+
+        let decode_elapsed = stage_start.map(|start| start.elapsed());
+        let stage_start = self.timing.as_ref().map(|_| Instant::now());
 
         // Stage 2: Execute triggers
         let res = match runnables {
@@ -1121,6 +1158,11 @@ where
             }
             Err(e) => Err(e),
         };
+
+        if let (Some(timing), Some(start)) = (&mut self.timing, stage_start) {
+            timing.fetch_decode += decode_elapsed.unwrap_or_default();
+            timing.wasm += start.elapsed();
+        }
 
         match res {
             // Triggers processed with no errors or with only deterministic errors.
