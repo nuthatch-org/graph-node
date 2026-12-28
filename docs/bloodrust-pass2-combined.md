@@ -81,3 +81,52 @@ and zero subgraph errors. The contract did not require an eth_call.
 ```text
 Dec 28 23:28:15.262 INFO Stage timing, poi: 19.20ms (0.20%), store_write: 1484.96ms (15.70%), entity_cache: 186.28ms (1.97%), eth_call: 0.00ms (0.00%), store_read: 1283.33ms (13.57%), wasm: 6200.14ms (65.55%), triggers: 240.90ms (2.55%), triggers_per_sec: 2114.38, blocks_per_sec: 105.72, wall_ms: 9459, blocks: 2..1001, deployment_id: 1, runner_index: 0, sgd: 1, subgraph_id: QmTJQBWeaTnkVcopLiaMWdD4s8NqQybDtwGYQo7YDSfsmZ, component: SubgraphInstanceManager
 ```
+
+## Release binaries
+
+**Measured.** The stock and combined binaries matched the saved build
+hashes. Pass 1 was compiled from a fresh archive with all local Rust
+sources refreshed to prevent Cargo from reusing newer Pass 2 objects.
+The build command was `cargo build --release --locked -p graph-node --bin graph-node`.
+The combined binary reports revision 8a2391403 and x86-64-baseline in
+its ELF notes. All shared libraries resolved on this host. These checks
+do not establish compatibility with every Linux distribution.
+
+| Build | Bytes | SHA256 |
+| --- | ---: | --- |
+| Stock b87b4c0c3 | 99234848 | `78511f44fdb92edcb0426a672d865260001a4c14b70fd6ede3fa8c73a113a177` |
+| Pass 1 f7a5f122e | 103999696 | `3b6ce540d78a7428906ead3520ab4f585442adbb1c1063eff6847a6bec033a76` |
+| Pass 2 8a2391403 | 103851992 | `2562cbf0c3a7a9b01da847da0cc756cb4026671c74749afcee4ce82c9e07fabf` |
+
+## Shared-host oracle measurements
+
+**Measured.** Each `RUNS=3 bash scripts/poi_oracle.sh` comparison used
+prebuilt binaries, a fresh Anvil chain, 5,000 blocks, 100,000 Transfer
+logs, local PostgreSQL 17.12 and offline Kubo. Timing instrumentation was
+unset. Each row lists runs in order. CPU is process time and RSS is
+VmHWM. The Pass 1 report's stall threshold counts wall times over 45 s.
+That threshold alone cannot identify allocator stalls under load.
+
+**Inferred.** This shared 32-CPU host was busy. The comparisons cannot
+isolate the clamp change or establish a quiet-host speedup. Compare hashes
+within each chain. The seventh oracle check counts errors and has no MD5.
+
+### Stock versus Pass 2
+
+**Measured.** One-minute load average rose from 18.25 to 22.75.
+All six runs matched on 7/7 checks.
+
+| Build | Wall s | CPU s | Peak RSS KiB | Stalls |
+| --- | --- | --- | --- | ---: |
+| Stock | 101.55, 81.93, 86.53 | 113.92, 92.71, 94.23 | 120348, 123928, 125788 | 3/3 |
+| Pass 2 | 59.20, 59.22, 73.86 | 63.76, 62.91, 74.69 | 133744, 132224, 136900 | 3/3 |
+
+| Check | Stock and Pass 2 |
+| --- | --- |
+| Live PoI | `488da28b1d9158b76b9fcbe082b875b1` |
+| PoI version rows | `3acf6bcc3791c9f1712f37c6678963fe` |
+| PoI vids | `0f591c041f18aca62922eedcbb37cc94` |
+| Entities | `2bc172e651fee5bb3a77ea4de742c415` |
+| Entity count | `d2241270d3b2a7924bc10d215333d03a` |
+| Head | `163339c1e533f6563cb32003c882dc4b` |
+| Error rows and ERRO lines | 0 |
