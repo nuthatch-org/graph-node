@@ -474,6 +474,18 @@ impl Column {
         if self.is_list() {
             write!(out, "[]")?;
         }
+        if self.is_list()
+            || matches!(
+                self.column_type,
+                ColumnType::BigDecimal
+                    | ColumnType::BigInt
+                    | ColumnType::Bytes
+                    | ColumnType::String
+                    | ColumnType::TSVector(_)
+            )
+        {
+            write!(out, " compression lz4")?;
+        }
         if self.is_primary_key() || !self.is_nullable() {
             write!(out, " not null")?;
         }

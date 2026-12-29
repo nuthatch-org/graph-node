@@ -438,7 +438,7 @@ mod data {
                   hash         bytea  not null primary key,
                   number       int8  not null,
                   parent_hash  bytea  not null,
-                  data         jsonb not null
+                  data         jsonb compression lz4 not null
                 );
                 create index blocks_number ON {nsp}.blocks using btree(number);
 
