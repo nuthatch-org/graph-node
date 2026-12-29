@@ -13,6 +13,10 @@
 #   RUNS                  runs per binary; every run is checked (default 1)
 #   OUT                   where logs, dumps and timings go (default: new temp dir)
 #   PROFILE_HOOK          optional command run in the background as `hook PID OUT`
+#   PG_TEMPLATE           0 (default): fresh database and migrations per run;
+#                         1: copy a migrated template (scripts/pg_template.sh);
+#                         blood: template for blood runs only, so the checks
+#                         compare it against the fresh-database stock runs
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,6 +33,9 @@ HTTP_PORT=${HTTP_PORT:-18000} ADMIN_PORT=${ADMIN_PORT:-18020}
 INDEX_PORT=${INDEX_PORT:-18030} METRICS_PORT=${METRICS_PORT:-18040}
 NODE_MODULES=${NODE_MODULES:?set NODE_MODULES to a node_modules with graph-cli and graph-ts}
 TIMEOUT=${TIMEOUT:-600}
+PG_TEMPLATE=${PG_TEMPLATE:-0}
+case $PG_TEMPLATE in 0 | 1 | blood) ;; *) echo "PG_TEMPLATE must be 0, 1 or blood" >&2; exit 2 ;; esac
+. "$ROOT/scripts/pg_template.sh"
 
 ANVIL_PID= NODE_PID= DB=
 cleanup() {
@@ -84,13 +91,30 @@ admin() {
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"
 }
 
+# --- templates, built before any run -----------------------------------------
+STOCK_TPL= BLOOD_TPL=
+template() {
+  local t0 t1
+  t0=$(date +%s.%N)
+  TPL=$(IPFS_URL=$IPFS_URL PGT_ADMIN_PORT=$ADMIN_PORT pgt_ensure "$1")
+  t1=$(date +%s.%N)
+  echo "template $TPL for $1 ready in $(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}')s"
+}
+
 # --- one indexing run --------------------------------------------------------
 run() {
   local label=$1 bin=$2 dir=$OUT/$1
   mkdir -p "$dir"
   DB="poi_oracle_$$_${label//-/_}"
-  createdb -T template0 -E UTF8 --lc-collate=C --lc-ctype=C "$DB"
-  for ext in pg_trgm btree_gist postgres_fdw pg_stat_statements; do q "create extension $ext" >/dev/null; done
+  local tpl=$STOCK_TPL s0 s1
+  [[ $label == blood-* ]] && tpl=$BLOOD_TPL
+  s0=$(date +%s.%N)
+  if [ -n "$tpl" ]; then
+    createdb -T "$tpl" "$DB"
+  else
+    createdb -T template0 -E UTF8 --lc-collate=C --lc-ctype=C "$DB"
+    for ext in $PGT_EXTENSIONS; do q "create extension $ext" >/dev/null; done
+  fi
 
   local url="postgresql://$PGUSER${PGPASSWORD:+:$PGPASSWORD}@$PGHOST:$PGPORT/$DB"
   GRAPH_LOG=info ETHEREUM_REORG_THRESHOLD=50 "$bin" \
@@ -103,6 +127,8 @@ run() {
     kill -0 "$NODE_PID" || { tail -20 "$dir/graph-node.log" >&2; exit 1; }
     sleep 0.1
   done
+  # Database creation plus graph-node startup, which runs any migrations.
+  s1=$(date +%s.%N)
 
   local t0 t1 head
   t0=$(date +%s.%N)
@@ -145,10 +171,12 @@ run() {
   grep -c ' ERRO ' "$dir/graph-node.log" >"$dir/erro_lines" || true
   dropdb --force "$DB"
   DB=
-  echo "$label seconds=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}') peak_rss_kb=$rss cpu_seconds=$cpu" | tee -a "$OUT/timings"
+  echo "$label seconds=$(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.2f", b - a}') peak_rss_kb=$rss cpu_seconds=$cpu setup_seconds=$(awk -v a="$s0" -v b="$s1" 'BEGIN {printf "%.3f", b - a}') template=${tpl:-none}" | tee -a "$OUT/timings"
 }
 
 : >"$OUT/timings"
+if [ "$PG_TEMPLATE" = 1 ]; then template "$STOCK_BIN"; STOCK_TPL=$TPL; fi
+if [ "$PG_TEMPLATE" != 0 ]; then template "$BLOOD_BIN"; BLOOD_TPL=$TPL; fi
 for i in $(seq "$RUNS"); do
   run "stock-$i" "$STOCK_BIN"
   run "blood-$i" "$BLOOD_BIN"
