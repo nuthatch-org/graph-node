@@ -1,0 +1,95 @@
+{
+  "accepted": true,
+  "bench_exclusive": false,
+  "deployment": "QmZt322er3sAga3mqrdSodppQLspHuqytwQBYvENt2Jd8H",
+  "rollback": {
+    "after": {
+      "end": 6179190,
+      "entities": 7,
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "result_sha256": "97e97fadf95c54e45646b003e4e398ca06f0beac3ef3ccf812325a5088fb03fb"
+    },
+    "before": {
+      "end": 6179190,
+      "entities": 7,
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "result_sha256": "97e97fadf95c54e45646b003e4e398ca06f0beac3ef3ccf812325a5088fb03fb"
+    },
+    "final_load": [
+      5.35009765625,
+      10.12255859375,
+      10.89404296875
+    ],
+    "load": [
+      5.5546875,
+      10.2431640625,
+      10.93701171875
+    ],
+    "seconds": 0.6160181029699743
+  },
+  "runs": {
+    "baseline": {
+      "blocks_s": 440.1354366746424,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": [
+        5.95166015625,
+        10.640625,
+        11.07763671875
+      ],
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": [
+        6.75732421875,
+        10.9521484375,
+        11.181640625
+      ],
+      "peak_kib": 87780,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "seconds": 8.851820770069025,
+      "wal_bytes": 1804464
+    },
+    "stock": {
+      "blocks_s": 439.9959871343731,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": [
+        5.58349609375,
+        10.40576171875,
+        10.99609375
+      ],
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": [
+        5.95166015625,
+        10.640625,
+        11.07763671875
+      ],
+      "peak_kib": 81220,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "seconds": 8.854626210057177,
+      "wal_bytes": 1804456
+    },
+    "tuned": {
+      "blocks_s": 416.2311827406064,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": [
+        5.5546875,
+        10.2431640625,
+        10.93701171875
+      ],
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": [
+        5.58349609375,
+        10.40576171875,
+        10.99609375
+      ],
+      "peak_kib": 87584,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "seconds": 9.360182902077213,
+      "wal_bytes": 1804528
+    }
+  },
+  "start": 6175295
+}

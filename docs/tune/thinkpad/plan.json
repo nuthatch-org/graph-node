@@ -1,0 +1,22 @@
+{
+  "env": {
+    "ETHEREUM_POLLING_INTERVAL": 5000,
+    "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 1000,
+    "GRAPH_QUERY_CACHE_MAX_MEM": 512,
+    "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true",
+    "STORE_CONNECTION_POOL_SIZE": 32
+  },
+  "postgres": {
+    "effective_io_concurrency": 200,
+    "shared_buffers": "4096MB",
+    "work_mem": "10MB"
+  },
+  "reasons": [
+    "Pool capped at 32 and a quarter of 200 connections for 32 usable threads.",
+    "Reserve 1/32 of 16384 MiB for query cache (up to 1024), 1/4 for shared buffers (up to 8192).",
+    "Budget work memory across 200 connections and eight operations per connection.",
+    "Use NVMe concurrency from transport and profile.",
+    "Poll every 5000 ms given RPC ok, median 96.5 ms. Halve the 1000 block range for slow RPC or heavy handlers (heavy=False).",
+    "Keep write batch memoization for 1 deployments and built-in Wasm paths. Native marker=False. No audited native mapping, so leave native handlers unset."
+  ]
+}
