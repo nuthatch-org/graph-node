@@ -5,6 +5,7 @@ mod instance_manager;
 mod loader;
 mod registrar;
 mod runner;
+mod stage_timing;
 mod state;
 mod stream;
 mod trigger_processor;

@@ -1,11 +1,9 @@
-use std::collections::VecDeque;
-
 use alloy::json_abi::Event;
 use alloy::rpc::types::Log;
 use anyhow::Result;
 use anyhow::anyhow;
 
-use crate::abi::{DynSolParam, DynSolValue};
+use crate::abi::DynSolParam;
 
 pub trait EventExt {
     fn decode_log(&self, log: &Log) -> Result<Vec<DynSolParam>>;
@@ -15,29 +13,30 @@ impl EventExt for Event {
     fn decode_log(&self, log: &Log) -> Result<Vec<DynSolParam>> {
         let log_data = log.data();
         let decoded_event = alloy::dyn_abi::EventExt::decode_log(self, log_data)?;
-        let mut indexed: VecDeque<DynSolValue> = decoded_event.indexed.into();
-        let mut body: VecDeque<DynSolValue> = decoded_event.body.into();
+        let indexed_len = decoded_event.indexed.len();
+        let body_len = decoded_event.body.len();
 
-        if self.inputs.len() != indexed.len() + body.len() {
+        if self.inputs.len() != indexed_len + body_len {
             return Err(anyhow!(
                 "unexpected number of decoded event inputs; expected {}, got {}",
                 self.inputs.len(),
-                indexed.len() + body.len(),
+                indexed_len + body_len,
             ));
         }
 
+        let mut indexed = decoded_event.indexed.into_iter();
+        let mut body = decoded_event.body.into_iter();
         let mut decoded_params = Vec::with_capacity(self.inputs.len());
 
         for input in &self.inputs {
+            let value = if input.indexed {
+                indexed.next().unwrap()
+            } else {
+                body.next().unwrap()
+            };
             decoded_params.push(DynSolParam {
                 name: input.name.clone(),
-                value: {
-                    if input.indexed {
-                        indexed.pop_front().unwrap()
-                    } else {
-                        body.pop_front().unwrap()
-                    }
-                },
+                value,
             });
         }
 
