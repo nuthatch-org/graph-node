@@ -44,6 +44,19 @@ unknown quota.
 
 ## Decisions and optional advice
 
+Scan reports physical cores, usable threads, ISA and a release to download.
+Use the recommendation on the scanned host. Tune checks the Linux flags shared
+by all processors. Zen 4 needs the additional znver4 features. Other v4 hosts
+use x86-64-v3, as do v3 hosts. Older or unverified CPUs get generic. If
+/proc/cpuinfo is unavailable, lscpu can supply topology and model information
+but cannot establish per-processor feature support.
+
+With known topology, tune recommends one Tokio runtime worker per physical
+core, limited by affinity and CPU quota. The store pool starts at two
+connections per worker with a floor of five, capped at 32 and one quarter of
+max_connections. Profiles without topology keep the previous thread-based
+pool sizing and runtime defaults. These are starting points for the proof gate.
+
 Block ranges default to at most 1000, or 500 for a slow RPC or heavy handlers.
 Providers cap eth_getLogs ranges: the quickstart's keyless endpoint rejects
 more than 1500 blocks. If you know your provider accepts 2000 or more, set

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from tune import decide, gate, END, INGESTOR, BASE, BASE_POI, check_load, probe, rollback
+from tune import cpu_info, decide, gate, END, INGESTOR, BASE, BASE_POI, check_load, probe, rollback
 
 
 class TuneTests(unittest.TestCase):
@@ -10,6 +10,69 @@ class TuneTests(unittest.TestCase):
                             postgres=dict(max_connections="200"),
                             rpc=dict(status="ok", latency_ms=80),
                             deployments=[], native_marker=True)
+
+    def cpu(self, flags, count=1, amd=False):
+        vendor = "AuthenticAMD" if amd else "GenuineIntel"
+        name = "AMD EPYC 9354P 32-Core Processor" if amd else "Intel Xeon"
+        return "\n\n".join(
+            f"processor : {i}\nvendor_id : {vendor}\nmodel name : {name}\n"
+            f"cpu family : {25 if amd else 6}\nmodel : 17\nphysical id : 0\n"
+            f"core id : {i // 2}\nflags : {flags}" for i in range(count))
+
+    v2 = "lm sse sse2 fxsr cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
+    v3 = v2 + " avx avx2 bmi1 bmi2 f16c fma abm movbe xsave"
+    v4 = v3 + " avx512f avx512bw avx512cd avx512dq avx512vl"
+    zen = (v4 + " adx aes avx512_bf16 avx512_bitalg avx512ifma avx512vbmi avx512_vbmi2"
+           " avx512_vnni avx512_vpopcntdq gfni pclmulqdq rdrand rdseed sha_ni sse4a"
+           " vaes vpclmulqdq xsavec xsaveopt xsaves")
+
+    def test_epyc_and_quota(self):
+        with patch("tune.Path.read_text", return_value=self.cpu(self.zen, 64, amd=True)):
+            info = cpu_info()
+        self.assertEqual((info["physical_cores"], info["architecture"], info["isa"]),
+                         (32, "Zen 4", "x86-64-v4"))
+        for threads, workers, pool in [(64, 32, 32), (4, 4, 8)]:
+            self.profile["host"].update(info, threads=threads)
+            plan = decide(self.profile)
+            self.assertEqual(plan["release_build"], "znver4")
+            self.assertIn("znver4", plan["reasons"][0])
+            self.assertEqual(plan["env"]["TOKIO_WORKER_THREADS"], workers)
+            self.assertEqual(plan["env"]["STORE_CONNECTION_POOL_SIZE"], pool)
+
+    def test_release_requires_all_features(self):
+        for flags, level, build in [
+                (self.v3, "x86-64-v3", "x86-64-v3"),
+                (self.v4, "x86-64-v4", "x86-64-v3"),
+                (self.v2, "x86-64-v2", "generic"),
+                ("lm sse2", "generic", "generic"),
+                (self.v3.replace("bmi2", ""), "x86-64-v2", "generic")]:
+            with self.subTest(flags=flags), patch("tune.Path.read_text", return_value=self.cpu(flags)):
+                info = cpu_info()
+                self.assertEqual((info["isa"], info["release_build"]), (level, build))
+        masked = self.cpu(self.zen.replace("vaes", ""), amd=True)
+        with patch("tune.Path.read_text", return_value=masked):
+            self.assertEqual(cpu_info()["release_build"], "x86-64-v3")
+        mixed = self.cpu(self.zen, amd=True) + "\n\n" + self.cpu(self.v2)
+        with patch("tune.Path.read_text", return_value=mixed):
+            self.assertEqual(cpu_info()["release_build"], "generic")
+
+    @patch("tune.Path.read_text", side_effect=OSError)
+    @patch("tune.sp.check_output")
+    def test_lscpu_topology_only(self, output, read):
+        output.return_value = """{"lscpu":[{"field":"Socket(s):","data":"2"},
+            {"field":"Core(s) per socket:","data":"3"},
+            {"field":"Model name:","data":"Intel Xeon"},
+            {"field":"Flags:","data":"avx2 avx512f"}]}"""
+        info = cpu_info()
+        self.assertEqual((info["model"], info["physical_cores"], info["release_build"]),
+                         ("Intel Xeon", 6, "generic"))
+        self.profile["host"].update(info, threads=12)
+        plan = decide(self.profile)
+        self.assertEqual(plan["env"]["STORE_CONNECTION_POOL_SIZE"], 12)
+        output.side_effect = FileNotFoundError
+        info = cpu_info()
+        self.assertEqual((info["model"], info["physical_cores"], info["release_build"]),
+                         ("unknown", None, "generic"))
 
     def test_fixed_profile(self):
         result = decide(self.profile)

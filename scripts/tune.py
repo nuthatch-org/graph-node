@@ -34,8 +34,75 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+# Linux exposes AVX flags only when the kernel supports the extended state.
+V2 = set("lm sse sse2 fxsr cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2".split())
+V3 = V2 | set("avx avx2 bmi1 bmi2 f16c fma abm movbe xsave".split())
+V4 = V3 | set("avx512f avx512bw avx512cd avx512dq avx512vl".split())
+ZEN4 = V4 | set("""
+    adx aes avx512_bf16 avx512_bitalg avx512ifma avx512vbmi avx512_vbmi2
+    avx512_vnni avx512_vpopcntdq gfni pclmulqdq rdrand rdseed sha_ni sse4a
+    vaes vpclmulqdq xsavec xsaveopt xsaves
+""".split())
+
+
+def is_zen4(cpu):
+    if cpu.get("vendor_id") != "AuthenticAMD" or cpu.get("cpu family") != "25":
+        return False
+    try:
+        model = int(cpu.get("model", ""))
+    except ValueError:
+        return False
+    return 0x10 <= model <= 0x1f or 0x60 <= model <= 0x7f or 0xa0 <= model <= 0xaf
+
+
+def cpu_info():
+    try:
+        raw = Path("/proc/cpuinfo").read_text()
+    except (OSError, UnicodeError):
+        raw = ""
+    records = []
+    for section in re.split(r"\n\s*\n", raw.strip()):
+        fields = {}
+        for line in section.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip()] = value.strip()
+        if "processor" in fields:
+            records.append(fields)
+    model = records[0].get("model name") if records else None
+    cores = None
+    if records and all(c.get("physical id", "").isdigit() and c.get("core id", "").isdigit()
+                       for c in records):
+        cores = len({(c["physical id"], c["core id"]) for c in records})
+    if not model or not cores:
+        try:
+            output = sp.check_output(["lscpu", "-J"], text=True, stderr=sp.DEVNULL,
+                                     env={**os.environ, "LC_ALL": "C"})
+            data = {row["field"].rstrip(":"): row["data"] for row in json.loads(output)["lscpu"]}
+            model = model or data.get("Model name")
+            count = int(data["Socket(s)"]) * int(data["Core(s) per socket"])
+            if count > 0:
+                cores = cores or count
+        except (OSError, sp.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+    # lscpu's summary alone cannot establish support on every processor.
+    flags = None
+    for c in records:
+        features = set(c.get("flags", "").split())
+        if "lzcnt" in features:
+            features.add("abm")
+        flags = features if flags is None else flags & features
+    flags = flags or set()
+    isa = ("x86-64-v4" if V4 <= flags else "x86-64-v3" if V3 <= flags else
+           "x86-64-v2" if V2 <= flags else "generic")
+    zen4 = bool(records) and all(map(is_zen4, records))
+    build = "znver4" if zen4 and ZEN4 <= flags else "x86-64-v3" if V3 <= flags else "generic"
+    return dict(model=model or "unknown", physical_cores=cores, isa=isa,
+                architecture="Zen 4" if zen4 else "unknown", release_build=build)
+
+
 def host(vm):
-    cpu = Path("/proc/cpuinfo").read_text()
     ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
     threads = len(os.sched_getaffinity(0))
     memory = ram
@@ -64,10 +131,7 @@ def host(vm):
     nvme = bool(devices) and all(d["tran"] == "nvme" and not d["rota"] for d in devices)
     if vm and (quota is None or quota > 4 or cap is None or cap > 8 * 1024**3):
         raise RuntimeError("run --vm in a 400% CPU, 8 GiB systemd scope")
-    return dict(model=re.search(r"model name\s*:\s*(.*)", cpu)[1],
-                physical_cores=len({(c.get("physical id"), c.get("core id"))
-                                    for section in cpu.strip().split("\n\n")
-                                    if (c := dict(re.findall(r"^([^:\n]+?)\s*:\s*(.*)$", section, re.M)))}),
+    return dict(**cpu_info(),
                 logical=os.cpu_count(), ram_mb=ram, disks=devices,
                 threads=threads,
                 memory_mb=memory,
@@ -237,6 +301,8 @@ def advise(adviser, cpu, ram):
 def decide(profile, adviser=None):
     h, pg, rpc = (profile[k] for k in ("host", "postgres", "rpc"))
     ram, cpu = h["memory_mb"], h["threads"]
+    workers = min(cpu, h.get("physical_cores") or cpu)
+    build = h.get("release_build", "generic")
     max_conn = int(pg["max_connections"])
     if ram < 1024 or max_conn < 20:
         raise ValueError("insufficient headroom")
@@ -259,13 +325,15 @@ def decide(profile, adviser=None):
     blocks = 500 if heavy or slow else (2000 if fast and limit and limit >= 2000 else 1000)
     if limit:
         blocks = min(blocks, limit)
-    env = {"STORE_CONNECTION_POOL_SIZE": min(max_conn // 4, max(5, cpu * 2), 32),
+    env = {"STORE_CONNECTION_POOL_SIZE": min(max_conn // 4, max(5, workers * 2), 32),
            "GRAPH_QUERY_CACHE_MAX_MEM": min(1024, ram // 32),
            "ETHEREUM_POLLING_INTERVAL": interval,
            "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": blocks,
            INGESTOR: min(64, cpu * (2 if slow else 4)),
            "GRAPH_ENTITY_CACHE_SIZE": min(256000, ram * 16),
            "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true"}
+    if h.get("physical_cores"):
+        env["TOKIO_WORKER_THREADS"] = workers
     native = profile["native_marker"] and bool(profile["deployments"]) and all(
         d.get("subgraph") == BASE for d in profile["deployments"])
     if native:
@@ -274,7 +342,9 @@ def decide(profile, adviser=None):
                 "work_mem": f"{max(1, min(32, ram // (8 * max_conn)))}MB",
                 "effective_io_concurrency": 200 if h["nvme"] and not h.get("vm_profile") else 16}
     reasons = [
-        f"Pool capped at 32 and a quarter of {max_conn} connections for {cpu} usable threads.",
+        f"Download the {build} release for this host ({h.get('isa', 'unknown')}).",
+        f"Size the pool at two connections per worker ({workers} workers), minimum five, "
+        f"capped at 32 and a quarter of {max_conn} connections.",
         f"Reserve 1/32 of {ram} MiB for query cache (up to 1024), 1/4 for shared buffers (up to 8192).",
         f"Budget work memory across {max_conn} connections and eight operations per connection.",
         f"Use {'NVMe' if postgres['effective_io_concurrency'] == 200 else 'conservative disk'} concurrency from transport and profile.",
@@ -285,7 +355,7 @@ def decide(profile, adviser=None):
         "Keep built-in Wasm paths and default write memoization to reuse repeated store operations.",
         "Enable only the audited Base mapping identified in the binary and store." if native else
         f"Leave native handlers unset. Require both binary markers (found={profile['native_marker']}) and exclusively the audited Base deployment."]
-    return dict(env=env, postgres=postgres, reasons=reasons)
+    return dict(env=env, postgres=postgres, reasons=reasons, release_build=build)
 
 
 def gate(runs, end=END, expected=None):
@@ -706,6 +776,8 @@ def render(action, result):
         host = result["host"]
         print(accent(f"{host['threads']} THREADS // {host['memory_mb']} MiB"))
         print(white(host["model"]))
+        print(grey(f"{host['physical_cores'] or 'unknown'} physical cores // {host['isa']}"))
+        print(white(f"Download the {host['release_build']} release for this host."))
         for key in ("postgres", "rpc", "deployments"):
             print(accent(key.upper()))
             print(json.dumps(result[key], indent=2))
