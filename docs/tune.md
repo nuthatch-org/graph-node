@@ -45,7 +45,9 @@ unknown quota.
 ## Decisions and optional advice
 
 Scan reports physical cores, usable threads, ISA and a release to download.
-Use the recommendation on the scanned host. Tune checks the Linux flags shared
+Scan and decide recommend the generic release. Pass `--cpu-specific` to get the
+CPU-specific build for the scanned host instead, which is reported as
+`host.release_build` in the profile. Tune checks the Linux flags shared
 by all processors. Zen 4 needs the additional znver4 features. Other v4 hosts
 use x86-64-v3, as do v3 hosts. Older or unverified CPUs get generic. If
 /proc/cpuinfo is unavailable, lscpu can supply topology and model information

@@ -298,11 +298,16 @@ def advise(adviser, cpu, ram):
             return value
 
 
-def decide(profile, adviser=None):
+def recommended_build(host, cpu_specific=False):
+    """Generic unless the operator opts in to the build detected for this CPU."""
+    return host.get("release_build", "generic") if cpu_specific else "generic"
+
+
+def decide(profile, adviser=None, cpu_specific=False):
     h, pg, rpc = (profile[k] for k in ("host", "postgres", "rpc"))
     ram, cpu = h["memory_mb"], h["threads"]
     workers = min(cpu, h.get("physical_cores") or cpu)
-    build = h.get("release_build", "generic")
+    build = recommended_build(h, cpu_specific)
     max_conn = int(pg["max_connections"])
     if ram < 1024 or max_conn < 20:
         raise ValueError("insufficient headroom")
@@ -777,7 +782,7 @@ def render(action, result):
         print(accent(f"{host['threads']} THREADS // {host['memory_mb']} MiB"))
         print(white(host["model"]))
         print(grey(f"{host['physical_cores'] or 'unknown'} physical cores // {host['isa']}"))
-        print(white(f"Download the {host['release_build']} release for this host."))
+        print(white(f"Download the {result['release_build']} release for this host."))
         for key in ("postgres", "rpc", "deployments"):
             print(accent(key.upper()))
             print(json.dumps(result[key], indent=2))
@@ -799,6 +804,9 @@ def main():
         if name == "scan":
             sub.add_argument("--external", action="store_true", help="use libpq PG variables and TUNE_METRICS_URL")
             sub.add_argument("--binary", type=Path)
+        if name in ("scan", "decide"):
+            sub.add_argument("--cpu-specific", action="store_true",
+                             help="recommend the CPU-specific release detected for this host, not generic")
         if name in ("scan", "bench"):
             sub.add_argument("--vm", action="store_true")
         if name in ("decide", "bench"):
@@ -821,9 +829,10 @@ def main():
     elif args.action == "apply":
         result = apply(Path.cwd(), args.trial)
     elif args.action == "decide":
-        result = decide(json.loads(args.profile.read_text()), args.adviser)
+        result = decide(json.loads(args.profile.read_text()), args.adviser, args.cpu_specific)
     elif args.action == "scan":
         result = scan(None if args.external else Path.cwd(), args.vm, os.getenv("TUNE_RPC_URL"), args.binary)
+        result["release_build"] = recommended_build(result["host"], args.cpu_specific)
     else:
         result = rollback(Path.cwd())
     if human(args):
