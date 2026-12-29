@@ -5,6 +5,8 @@ use graph::{prelude::MetricsRegistry, prometheus::Registry};
 #[macro_use]
 extern crate diesel;
 
+#[cfg(all(test, target_os = "linux"))]
+mod allocator;
 pub mod chain;
 pub mod config;
 mod helpers;
