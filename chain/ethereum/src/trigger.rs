@@ -155,7 +155,7 @@ impl ToAscPtr for MappingTrigger {
                     DynSolValue::FixedBytes(b, 32) => Value::Bytes(Bytes::from(b.as_slice())),
                     _ => return None,
                 };
-                Some((p.name.clone(), value))
+                Some(value)
             })
             .collect::<Option<_>>()?;
         Some(NativeEvent {
