@@ -1050,36 +1050,26 @@ impl Layout {
 
         let _section = stopwatch.start_section("delete_modification_clamp_range_query");
         let mut count = 0;
-        // Consecutive clamp runs, in the order `clamps_by_block` yields
-        // them, share a statement until the chunk reaches
-        // `DELETE_OPERATION_CHUNK_SIZE`. A chunk whose ids all share one
-        // block keeps the single-block query.
-        let clamps: Vec<_> = group
-            .clamps_by_block()
-            .flat_map(|(block, rows)| rows.iter().map(move |row| (block, row.id())))
-            .collect();
-        for chunk in clamps.chunks(DELETE_OPERATION_CHUNK_SIZE) {
-            let block = chunk[0].0;
-            // FIXME: we clone all the ids here
-            let ids = IdList::try_from_iter(
-                group.entity_type.id_type()?,
-                chunk.iter().map(|(_, id)| (*id).to_owned()),
-            )?;
-            // Execute inside the branch: `for_blocks` borrows the per-id
-            // block slice, which only exists for a multi-block chunk.
-            let updated = if chunk.iter().all(|(b, _)| *b == block) {
-                ClampRangeQuery::new(table, &ids, block)?
+        for (block, rows) in group.clamps_by_block() {
+            let ids: Vec<_> = rows.iter().map(|eref| eref.id()).collect();
+            for chunk in ids.chunks(DELETE_OPERATION_CHUNK_SIZE) {
+                // FIXME: we clone all the ids here
+                let chunk = IdList::try_from_iter(
+                    group.entity_type.id_type()?,
+                    chunk.iter().map(|id| (*id).to_owned()),
+                )?;
+                count += ClampRangeQuery::new(table, &chunk, block)?
                     .execute(conn)
                     .await
-            } else {
-                let blocks: Vec<_> = chunk.iter().map(|(block, _)| *block).collect();
-                ClampRangeQuery::for_blocks(table, &ids, &blocks)?
-                    .execute(conn)
-                    .await
-            };
-            count += updated.map_err(|e| {
-                StoreError::write_failure(e, group.entity_type.as_str(), block, chunk_details(&ids))
-            })?;
+                    .map_err(|e| {
+                        StoreError::write_failure(
+                            e,
+                            group.entity_type.as_str(),
+                            block,
+                            chunk_details(&chunk),
+                        )
+                    })?
+            }
         }
         Ok(count)
     }
