@@ -7,6 +7,7 @@ pub mod to_from;
 ///
 /// Pre-processes modules and manages their threads. Serves as an interface from `host` to `module`.
 pub mod mapping;
+pub mod native_handlers;
 
 /// WASM module instance.
 pub mod module;
