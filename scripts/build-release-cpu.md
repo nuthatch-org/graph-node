@@ -13,6 +13,15 @@ scripts/build-release-cpu.sh znver4
 (cd "$OUT" && sha256sum -c ./*.sha256)
 ```
 
+Published binaries must run on glibc 2.30. A plain build links against the
+host's glibc, so for a release install zig and cargo-zigbuild and set the
+baseline, then check the highest version each binary needs:
+
+```bash
+GLIBC=2.30 scripts/build-release-cpu.sh
+objdump -T "$OUT/graph-node-generic" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+```
+
 The default is baseline x86-64. The script replaces ambient Rust flags and
 uses the locked release profile. CPU flags apply to Rust target code.
 Do not set host-specific CFLAGS or CXXFLAGS. Each binary has a checksum
