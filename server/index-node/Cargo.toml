@@ -4,11 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["near"]
+near = ["dep:graph-chain-near"]
+
 [dependencies]
 async-trait = { workspace = true }
 blake3 = "1.8"
 graph = { path = "../../graph" }
 graph-graphql = { path = "../../graphql" }
 graph-chain-ethereum = { path = "../../chain/ethereum" }
-graph-chain-near = { path = "../../chain/near" }
+graph-chain-near = { optional = true, path = "../../chain/near" }
 git-testament = { workspace = true }

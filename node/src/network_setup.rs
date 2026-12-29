@@ -315,6 +315,9 @@ impl Networks {
                     block_ingestor::<graph_chain_ethereum::Chain>(logger, id, chain, &mut res)
                         .await?
                 }
+                #[cfg(not(feature = "near"))]
+                BlockchainKind::Near => bail!("NEAR support is disabled"),
+                #[cfg(feature = "near")]
                 BlockchainKind::Near => {
                     block_ingestor::<graph_chain_near::Chain>(logger, id, chain, &mut res).await?
                 }

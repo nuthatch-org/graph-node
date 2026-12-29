@@ -310,6 +310,13 @@ where
                 )
                 .await?
             }
+            #[cfg(not(feature = "near"))]
+            BlockchainKind::Near => {
+                return Err(SubgraphRegistrarError::Unknown(anyhow!(
+                    "NEAR support is disabled"
+                )));
+            }
+            #[cfg(feature = "near")]
             BlockchainKind::Near => {
                 create_subgraph_version::<graph_chain_near::Chain, _>(
                     &logger,

@@ -546,6 +546,14 @@ impl<S: Store> IndexNodeResolver<S> {
                 )
                 .await?
             }
+            #[cfg(not(feature = "near"))]
+            BlockchainKind::Near => {
+                return Err(SubgraphManifestResolveError::ResolveError(anyhow!(
+                    "NEAR support is disabled"
+                ))
+                .into());
+            }
+            #[cfg(feature = "near")]
             BlockchainKind::Near => {
                 let unvalidated_subgraph_manifest =
                     UnvalidatedSubgraphManifest::<graph_chain_near::Chain>::resolve(
@@ -669,6 +677,7 @@ impl<S: Store> IndexNodeResolver<S> {
         // Ugly, but we can't get back an object trait from the `BlockchainMap`,
         // so this seems like the next best thing.
         try_resolve_for_chain!(graph_chain_ethereum::Chain);
+        #[cfg(feature = "near")]
         try_resolve_for_chain!(graph_chain_near::Chain);
 
         // If you're adding support for a new chain and this `match` clause just

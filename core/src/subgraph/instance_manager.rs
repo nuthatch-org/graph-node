@@ -102,6 +102,9 @@ impl<S: SubgraphStore> SubgraphInstanceManagerTrait for SubgraphInstanceManager<
 
                         self.start_subgraph_inner(logger, loc, runner).await
                     }
+                    #[cfg(not(feature = "near"))]
+                    BlockchainKind::Near => Err(anyhow!("NEAR support is disabled")),
+                    #[cfg(feature = "near")]
                     BlockchainKind::Near => {
                         let runner = instance_manager
                             .build_subgraph_runner::<graph_chain_near::Chain>(

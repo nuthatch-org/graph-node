@@ -423,6 +423,9 @@ pub async fn networks_as_chains(
                 blockchain_map
                     .insert::<graph_chain_ethereum::Chain>(chain_id.clone(), Arc::new(chain));
             }
+            #[cfg(not(feature = "near"))]
+            BlockchainKind::Near => unreachable!("NEAR chains are rejected by config validation"),
+            #[cfg(feature = "near")]
             BlockchainKind::Near => {
                 let firehose_endpoints = networks.firehose_endpoints(chain_id.clone());
                 let chain = graph_chain_near::Chain::new(
