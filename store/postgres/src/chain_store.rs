@@ -2887,7 +2887,7 @@ fn cached_upsert_serializes_once_and_preserves_json() {
     let upsert = BlockUpsert::new(&block);
     let cached = upsert.for_cache().unwrap().data;
     let stored = upsert.data;
-    assert_eq!(block.0.load(Ordering::SeqCst), 1);
+    assert_eq!(block.0.into_inner(), 1);
     assert_eq!(cached.as_ref(), Some(&stored));
     assert_eq!(
         json::to_vec(&stored).unwrap(),
