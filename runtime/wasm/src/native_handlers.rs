@@ -22,7 +22,8 @@ pub const ENV_VAR: &str = "GRAPH_NATIVE_HANDLERS";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeEvent {
-    pub params: HashMap<String, Value>,
+    /// AssemblyScript generated accessors use ABI order, independent of names.
+    pub params: Vec<Value>,
     pub transaction_hash: String,
     pub transaction_from: Bytes,
     pub gas_price: BigInt,
@@ -32,26 +33,26 @@ pub struct NativeEvent {
 }
 
 impl NativeEvent {
-    fn param(&self, name: &str) -> anyhow::Result<&Value> {
+    fn param(&self, index: usize) -> anyhow::Result<&Value> {
         self.params
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("missing native event parameter `{name}`"))
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("missing native event parameter #{index}"))
     }
 
-    fn bigint(&self, name: &str) -> anyhow::Result<BigInt> {
-        match self.param(name)? {
+    fn bigint(&self, index: usize) -> anyhow::Result<BigInt> {
+        match self.param(index)? {
             Value::BigInt(value) => Ok(value.clone()),
             value => Err(anyhow::anyhow!(
-                "event parameter `{name}` is not a BigInt: {value:?}"
+                "event parameter #{index} is not a BigInt: {value:?}"
             )),
         }
     }
 
-    fn bytes(&self, name: &str) -> anyhow::Result<Bytes> {
-        match self.param(name)? {
+    fn bytes(&self, index: usize) -> anyhow::Result<Bytes> {
+        match self.param(index)? {
             Value::Bytes(value) => Ok(value.clone()),
             value => Err(anyhow::anyhow!(
-                "event parameter `{name}` is not Bytes: {value:?}"
+                "event parameter #{index} is not Bytes: {value:?}"
             )),
         }
     }
@@ -85,11 +86,7 @@ pub fn supports(handler: &str) -> bool {
 }
 
 fn position_id(token_id: &BigInt) -> String {
-    let (sign, bytes) = token_id.to_bytes_be();
-    if sign != graph::prelude::BigIntSign::Plus {
-        return "0x0".to_string();
-    }
-    format!("0x{}", hex::encode(bytes).trim_start_matches('0'))
+    token_id.to_string()
 }
 
 fn fields<const N: usize>(fields: [(&str, Value); N]) -> HashMap<Word, Value> {
@@ -189,10 +186,10 @@ pub async fn process(
 }
 
 async fn transfer(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<()> {
-    let token_id = event.bigint("id")?;
+    let token_id = event.bigint(2)?;
     let position_id = position_id(&token_id);
-    let to = event.bytes("to")?;
-    let from = event.bytes("from")?;
+    let to = event.bytes(1)?;
+    let from = event.bytes(0)?;
     let mut position = match ctx.get("Position", &position_id).await? {
         Some(entity) => entity
             .sorted_ref()
@@ -232,8 +229,8 @@ async fn subscription(
     event: &NativeEvent,
     subscribe: bool,
 ) -> anyhow::Result<()> {
-    let token_id = event.bigint("tokenId")?;
-    let subscriber = event.bytes("subscriber")?;
+    let token_id = event.bigint(0)?;
+    let subscriber = event.bytes(1)?;
     let entity_type = if subscribe {
         "Subscribe"
     } else {
@@ -258,14 +255,14 @@ async fn subscription(
 }
 
 async fn arrakis(ctx: &mut Context<'_>, event: &NativeEvent) -> anyhow::Result<()> {
-    let hook = event.bytes("hook")?.to_string();
+    let hook = event.bytes(0)?.to_string();
     ctx.set(
         "ArrakisHook",
         &hook,
         fields([
             ("id", Value::String(hook.clone())),
-            ("module", event.param("module")?.clone()),
-            ("salt", event.param("salt")?.clone()),
+            ("module", event.param(1)?.clone()),
+            ("salt", event.param(2)?.clone()),
             ("createdAtTimestamp", Value::BigInt(event.timestamp())),
             (
                 "createdAtBlockNumber",
@@ -296,13 +293,13 @@ mod tests {
     }
 
     #[test]
-    fn position_ids_match_assembly_script_hex() {
-        assert_eq!(position_id(&BigInt::from(0)), "0x0");
-        assert_eq!(position_id(&BigInt::from(15)), "0xf");
-        assert_eq!(position_id(&BigInt::from(256)), "0x100");
+    fn position_ids_match_deployed_decimal_strings() {
+        assert_eq!(position_id(&BigInt::from(0)), "0");
+        assert_eq!(position_id(&BigInt::from(15)), "15");
+        assert_eq!(position_id(&BigInt::from(256)), "256");
         assert_eq!(
             position_id(&BigInt::from_str("12345678901234567890").unwrap()),
-            "0xab54a98ceb1f0ad2"
+            "12345678901234567890"
         );
     }
 }
