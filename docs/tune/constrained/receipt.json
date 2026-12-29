@@ -1,0 +1,189 @@
+{
+  "accepted": true,
+  "bench_exclusive": {
+    "bench-exclusive": "owned",
+    "codspeed-bench/bench-exclusive": "absent"
+  },
+  "deployment": "QmZt322er3sAga3mqrdSodppQLspHuqytwQBYvENt2Jd8H",
+  "end": 6179190,
+  "expected": null,
+  "host": {
+    "cpu_quota": 4.0,
+    "disks": [
+      {
+        "name": "nvme0n1",
+        "rota": false,
+        "tran": "nvme",
+        "type": "disk"
+      }
+    ],
+    "logical": 32,
+    "memory_max_bytes": 8589934592,
+    "memory_mb": 8192,
+    "model": "13th Gen Intel(R) Core(TM) i9-13980HX",
+    "nvme": true,
+    "physical_cores": 24,
+    "ram_mb": 63967,
+    "threads": 4,
+    "vm_profile": true
+  },
+  "io_priority": "idle",
+  "rollback": {
+    "after": {
+      "end": 6179190,
+      "entities": 7,
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "result_sha256": "97e97fadf95c54e45646b003e4e398ca06f0beac3ef3ccf812325a5088fb03fb"
+    },
+    "before": {
+      "end": 6179190,
+      "entities": 7,
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "result_sha256": "97e97fadf95c54e45646b003e4e398ca06f0beac3ef3ccf812325a5088fb03fb"
+    },
+    "final_load": {
+      "average": [
+        12.8251953125,
+        7.62451171875,
+        6.09033203125
+      ],
+      "exclusive": {
+        "bench-exclusive": "owned",
+        "codspeed-bench/bench-exclusive": "absent"
+      }
+    },
+    "load": {
+      "average": [
+        12.0263671875,
+        7.38134765625,
+        6.00439453125
+      ],
+      "exclusive": {
+        "bench-exclusive": "owned",
+        "codspeed-bench/bench-exclusive": "absent"
+      }
+    },
+    "postgres": {
+      "effective_io_concurrency": "1",
+      "shared_buffers": "16384",
+      "work_mem": "4096"
+    },
+    "seconds": 1.468175460002385
+  },
+  "runs": {
+    "baseline": {
+      "blocks_s": 409.79637232969105,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": {
+        "average": [
+          10.5830078125,
+          6.71826171875,
+          5.75830078125
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": {
+        "average": [
+          9.568359375,
+          6.400390625,
+          5.64697265625
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "peak_kib": 81132,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "postgres": {
+        "effective_io_concurrency": "1",
+        "shared_buffers": "16384",
+        "work_mem": "4096"
+      },
+      "seconds": 9.507160782930441,
+      "wal_bytes": 1804528
+    },
+    "stock": {
+      "blocks_s": 403.5384773101047,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": {
+        "average": [
+          11.8642578125,
+          7.18994140625,
+          5.92822265625
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": {
+        "average": [
+          11.09716796875,
+          6.88916015625,
+          5.81884765625
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "peak_kib": 72928,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "postgres": {
+        "effective_io_concurrency": "1",
+        "shared_buffers": "16384",
+        "work_mem": "4096"
+      },
+      "seconds": 9.654593599028885,
+      "wal_bytes": 1804392
+    },
+    "tuned": {
+      "blocks_s": 407.70192865476344,
+      "end": 6179190,
+      "entities": 7,
+      "final_load": {
+        "average": [
+          12.0263671875,
+          7.38134765625,
+          6.00439453125
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "hash": "0x9e013fd31b2b1467b24c291b3be9f2c8507430aba927779a1bf37c99538d11fa",
+      "load": {
+        "average": [
+          11.8642578125,
+          7.18994140625,
+          5.92822265625
+        ],
+        "exclusive": {
+          "bench-exclusive": "owned",
+          "codspeed-bench/bench-exclusive": "absent"
+        }
+      },
+      "peak_kib": 80356,
+      "poi": "0x30438e6693c57a489c37ce23aab63a5be538045221919a25ae54163e755b9a7a",
+      "postgres": {
+        "effective_io_concurrency": "16",
+        "shared_buffers": "262144",
+        "work_mem": "5120"
+      },
+      "seconds": 9.556000906974077,
+      "wal_bytes": 1852216
+    }
+  },
+  "start": 6175295
+}
