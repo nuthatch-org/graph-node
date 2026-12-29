@@ -1,9 +1,9 @@
 name: Continuous Integration
 on:
   push:
-    branches: [master]
+    branches: [master, bloodrust/main]
   pull_request:
-    branches: [master]
+    branches: [master, bloodrust/main]
   workflow_dispatch:
 
 permissions:
