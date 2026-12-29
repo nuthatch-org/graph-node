@@ -34,10 +34,20 @@ class TuneTests(unittest.TestCase):
         for threads, workers, pool in [(64, 32, 32), (4, 4, 8)]:
             self.profile["host"].update(info, threads=threads)
             plan = decide(self.profile)
-            self.assertEqual(plan["release_build"], "znver4")
-            self.assertIn("znver4", plan["reasons"][0])
+            self.assertEqual(plan["release_build"], "generic")
+            opted_in = decide(self.profile, cpu_specific=True)
+            self.assertEqual(opted_in["release_build"], "znver4")
+            self.assertIn("znver4", opted_in["reasons"][0])
             self.assertEqual(plan["env"]["TOKIO_WORKER_THREADS"], workers)
             self.assertEqual(plan["env"]["STORE_CONNECTION_POOL_SIZE"], pool)
+
+    def test_recommends_generic_release_by_default(self):
+        for detected in ("generic", "x86-64-v3", "znver4"):
+            self.profile["host"]["release_build"] = detected
+            plan = decide(self.profile)
+            self.assertEqual(plan["release_build"], "generic")
+            self.assertIn("Download the generic release", plan["reasons"][0])
+            self.assertEqual(decide(self.profile, cpu_specific=True)["release_build"], detected)
 
     def test_release_requires_all_features(self):
         for flags, level, build in [

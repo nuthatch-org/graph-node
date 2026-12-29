@@ -146,6 +146,7 @@ mod data {
     use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
     use graph::blockchain::{Block, BlockHash};
     use graph::data::store::scalar::Bytes;
+    use graph::env::ENV_VARS;
     use graph::internal_error;
     use graph::prelude::alloy::primitives::{Address, B256};
     use graph::prelude::transaction_receipt::LightTransactionReceipt;
@@ -404,6 +405,36 @@ mod data {
         }
     }
 
+    /// The DDL for the tables of a chain that uses `Storage::Private`
+    pub(super) fn chain_ddl(nsp: &str, lz4: bool) -> String {
+        let compression = if lz4 { " compression lz4" } else { "" };
+        format!(
+            "
+                create schema {nsp};
+                create table {nsp}.blocks (
+                  hash         bytea  not null primary key,
+                  number       int8  not null,
+                  parent_hash  bytea  not null,
+                  data         jsonb{compression} not null
+                );
+                create index blocks_number ON {nsp}.blocks using btree(number);
+
+                create table {nsp}.call_cache (
+                  id               bytea not null primary key,
+                  return_value     bytea not null,
+                  contract_address bytea not null,
+                  block_number     int4 not null
+                );
+                create index call_cache_block_number_idx ON {nsp}.call_cache(block_number);
+
+                create table {nsp}.call_meta (
+                    contract_address bytea not null primary key,
+                    accessed_at      date  not null
+                );
+            "
+        )
+    }
+
     impl Storage {
         const PREFIX: &'static str = "chain";
         const PUBLIC: &'static str = "public";
@@ -430,39 +461,11 @@ mod data {
         /// a regular migration will already have created the `ethereum_blocks`
         /// table
         pub(super) async fn create(&self, conn: &mut AsyncPgConnection) -> Result<(), Error> {
-            fn make_ddl(nsp: &str) -> String {
-                format!(
-                    "
-                create schema {nsp};
-                create table {nsp}.blocks (
-                  hash         bytea  not null primary key,
-                  number       int8  not null,
-                  parent_hash  bytea  not null,
-                  data         jsonb compression lz4 not null
-                );
-                create index blocks_number ON {nsp}.blocks using btree(number);
-
-                create table {nsp}.call_cache (
-                  id               bytea not null primary key,
-                  return_value     bytea not null,
-                  contract_address bytea not null,
-                  block_number     int4 not null
-                );
-                create index call_cache_block_number_idx ON {nsp}.call_cache(block_number);
-
-                create table {nsp}.call_meta (
-                    contract_address bytea not null primary key,
-                    accessed_at      date  not null
-                );
-            ",
-                    nsp = nsp
-                )
-            }
-
             match self {
                 Storage::Shared => Ok(()),
                 Storage::Private(Schema { name, .. }) => {
-                    conn.batch_execute(&make_ddl(name)).await?;
+                    conn.batch_execute(&chain_ddl(name, ENV_VARS.store.lz4_toast))
+                        .await?;
                     Ok(())
                 }
             }

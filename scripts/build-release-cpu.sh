@@ -27,7 +27,12 @@ fi
 # Explicit target keeps CPU flags off host build scripts and proc macros.
 dir=$(cargo metadata --locked --format-version 1 --no-deps |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-cargo build --locked --release --target "$triple" -p graph-node --bin graph-node
+# GLIBC=2.30 links against that glibc baseline with cargo-zigbuild.
+if [[ -n ${GLIBC:-} ]]; then
+    cargo zigbuild --locked --release --target "$triple.$GLIBC" -p graph-node --bin graph-node
+else
+    cargo build --locked --release --target "$triple" -p graph-node --bin graph-node
+fi
 bin=$dir/$triple/release/graph-node
 mkdir -p "$out"
 install -m755 "$bin" "$out/$name"
