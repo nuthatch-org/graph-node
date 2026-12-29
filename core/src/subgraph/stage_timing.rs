@@ -7,7 +7,7 @@ static INTERVAL: LazyLock<u64> =
     LazyLock::new(|| parse_interval(std::env::var("GRAPH_STAGE_TIMING_BLOCKS").ok().as_deref()));
 
 fn parse_interval(value: Option<&str>) -> u64 {
-    value.and_then(|s| s.parse().ok()).unwrap_or(100)
+    value.and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 fn percent(part: Duration, wall: Duration) -> f64 {
@@ -96,10 +96,10 @@ mod tests {
 
     #[test]
     fn interval() {
-        assert_eq!(parse_interval(None), 100);
+        assert_eq!(parse_interval(None), 0);
         assert_eq!(parse_interval(Some("0")), 0);
         assert_eq!(parse_interval(Some("17")), 17);
-        assert_eq!(parse_interval(Some("invalid")), 100);
+        assert_eq!(parse_interval(Some("invalid")), 0);
     }
 
     #[test]
