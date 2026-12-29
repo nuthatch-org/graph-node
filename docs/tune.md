@@ -18,6 +18,8 @@ bash "$repo/scripts/quickstart.sh" prepare-rollback
 Terminals show a summary. Use `--json` after any action for JSON only.
 Redirected scan, decide and rollback retain JSON. Redirected bench prints
 stage names unless asked for JSON. NO_COLOR disables terminal styling.
+Scripts, agents and other noninteractive callers should pass `--json` or
+redirect output. A nonempty CI variable also turns off the summary.
 
 ## Scan an existing node
 
@@ -41,6 +43,13 @@ headers. A 429 or zero remaining budget ends probing. No headers means
 unknown quota.
 
 ## Decisions and optional advice
+
+Block ranges default to at most 1000, or 500 for a slow RPC or heavy handlers.
+Providers cap eth_getLogs ranges: the quickstart's keyless endpoint rejects
+more than 1500 blocks. If you know your provider accepts 2000 or more, set
+TUNE_RPC_MAX_BLOCK_RANGE to that limit before `scan` or `bench`. Light NVMe
+workloads then use 2000. A smaller limit caps the recommendation. Do not reuse
+such a plan with a different provider.
 
 Review the explanations alongside each plan, especially memory across
 concurrent operations. The native selector requires both the feature and
@@ -68,8 +77,11 @@ head. Baseline and stock use unmodified PostgreSQL settings. Only the tuned
 scratch cluster restarts with the plan. Receipts report effective shared
 buffers in 8 KiB pages, work memory in KiB, I/O concurrency, node peak RSS,
 elapsed time, WAL insert bytes, load and both exclusive markers. WAL volume
-is a write proxy. The caller must own every present marker via an exact
-BENCH_EXCLUSIVE_TOKEN match. Tune never removes another job's marker.
+is a write proxy. The caller must own every present marker: its `token=` line
+must match BENCH_EXCLUSIVE_TOKEN exactly. Tune never removes another job's
+marker. When a quickstart step fails, the error includes its last message and
+the last node warning, with URLs and credentials redacted. Review it before
+sharing.
 
 Gravatar uses mainnet blocks 6175295 through 6179190. For the Base field
 window, supply TUNE_RPC_URL for a Base archive endpoint and a directory

@@ -52,6 +52,45 @@ class TuneTests(unittest.TestCase):
             self.assertFalse(gate({**runs, "tuned": {**runs["tuned"], **change}}))
         self.assertFalse(gate({k: {**v, "poi": None} for k, v in runs.items()}))
 
+    def test_block_range_respects_rpc_limit(self):
+        def blocks():
+            return decide(self.profile)["env"]["GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE"]
+
+        # Unconstrained NVMe host, unknown RPC: stay under the keyless 1500 cap.
+        self.profile["host"] = dict(memory_mb=65536, threads=32, nvme=True)
+        self.assertEqual(blocks(), 1000)
+        for limit, expected in ((1500, 1000), (2000, 2000), (10000, 2000), (800, 800), (100, 100)):
+            self.profile["rpc"]["max_block_range"] = limit
+            self.assertEqual(blocks(), expected)
+        self.profile["deployments"] = [dict(handlers=dict(callHandlers=1, blockHandlers=0))]
+        self.assertEqual(blocks(), 100)
+
+    @patch("tune.sp.run")
+    def test_failure_diagnostic_is_redacted(self, run):
+        import subprocess, tempfile
+        from tune import quick, write, Path
+
+        def fail(command, stderr, **kwargs):
+            stderr.write(b"noise hunter2\nError: timed out waiting for subgraph data\n")
+            raise subprocess.CalledProcessError(1, command)
+
+        run.side_effect = fail
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".quickstart").mkdir()
+            write(root / ".quickstart/config.json",
+                  dict(password="hunter2", rpc="https://rpc.invalid/v3/abc123"))
+            (root / ".quickstart/node.log").write_text(
+                "WARN Block range too large, url: https://rpc.invalid/v3/abc123, password=hunter2, "
+                "Authorization: Bearer xyz987, key " + "k" * 40 + "\n")
+            with self.assertRaises(RuntimeError) as raised:
+                quick(root, "query")
+        message = str(raised.exception)
+        self.assertIn("quickstart query failed: Error: timed out", message)
+        self.assertIn("Block range too large", message)
+        for secret in ("hunter2", "abc123", "xyz987", "kkkk", "rpc.invalid"):
+            self.assertNotIn(secret, message)
+
     def test_native_scope(self):
         target = dict(subgraph=BASE, handlers=dict(callHandlers=0, blockHandlers=0), eth_call_share=None)
         self.profile["deployments"] = [target]
@@ -72,12 +111,20 @@ class TuneTests(unittest.TestCase):
     @patch.dict("tune.os.environ", BENCH_EXCLUSIVE_TOKEN="local")
     @patch("tune.Path.read_bytes")
     def test_flags(self, read, load):
-        read.side_effect = [FileNotFoundError(), b"foreign"]
+        def flag(token):
+            return b"token=" + token + b"\npid=123\nstarted=1798550000\n"
+
+        for other in (flag(b"foreign"), flag(b"local-2"), flag(b"loca"), b"local\n",
+                      b"pid=123\nstarted=1\n", flag(b"foreign") + flag(b"local")):
+            read.side_effect = [other]
+            with self.assertRaises(RuntimeError):
+                check_load()
+        read.side_effect = [FileNotFoundError(), flag(b"foreign")]
         with self.assertRaises(RuntimeError):
             check_load()
-        read.side_effect = [b"local\n", FileNotFoundError()]
+        read.side_effect = [flag(b"local"), FileNotFoundError()]
         self.assertEqual(list(check_load()["exclusive"].values()), ["owned", "absent"])
-        read.side_effect = [b"foreign"]
+        read.side_effect = [flag(b"foreign")]
         with self.assertRaises(RuntimeError):
             check_load()
 
@@ -120,6 +167,9 @@ class TuneTests(unittest.TestCase):
         from tune import render, human
         from argparse import Namespace
         self.assertFalse(human(Namespace(json=True)))
+        self.assertTrue(human(Namespace(json=False)))
+        with patch.dict("tune.os.environ", CI="1"):
+            self.assertFalse(human(Namespace(json=False)))
         render("decide", decide(self.profile))
         self.assertIn("BLOODRUST // DECIDE", output.call_args_list[0].args[0])
         self.assertNotIn("\033", str(output.call_args_list))

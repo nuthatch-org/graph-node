@@ -12,6 +12,7 @@ import shutil
 import statistics
 import subprocess as sp
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -163,6 +164,11 @@ def scan(root, vm=False, rpc=None, binary=None):
     before = writes(root)
     start = time.monotonic()
     latency = probe(rpc if root is None else rpc or config(root)["rpc"])
+    declared = os.getenv("TUNE_RPC_MAX_BLOCK_RANGE")
+    if declared:
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", declared):
+            raise RuntimeError("TUNE_RPC_MAX_BLOCK_RANGE must be a positive integer")
+        latency["max_block_range"] = int(declared)
     time.sleep(1)
     after = writes(root)
     elapsed = time.monotonic() - start
@@ -248,10 +254,15 @@ def decide(profile, adviser=None):
         except (ValueError, OSError, sp.SubprocessError):
             reason += ", adviser failed so retain conservative default"
     fast = not heavy and not slow and h["nvme"] and not h.get("vm_profile")
+    # Providers cap eth_getLogs ranges, so exceed 1000 only on a declared limit.
+    limit = rpc.get("max_block_range")
+    blocks = 500 if heavy or slow else (2000 if fast and limit and limit >= 2000 else 1000)
+    if limit:
+        blocks = min(blocks, limit)
     env = {"STORE_CONNECTION_POOL_SIZE": min(max_conn // 4, max(5, cpu * 2), 32),
            "GRAPH_QUERY_CACHE_MAX_MEM": min(1024, ram // 32),
            "ETHEREUM_POLLING_INTERVAL": interval,
-           "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 500 if heavy or slow else (2000 if fast else 1000),
+           "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": blocks,
            INGESTOR: min(64, cpu * (2 if slow else 4)),
            "GRAPH_ENTITY_CACHE_SIZE": min(256000, ram * 16),
            "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true"}
@@ -268,7 +279,7 @@ def decide(profile, adviser=None):
         f"Budget work memory across {max_conn} connections and eight operations per connection.",
         f"Use {'NVMe' if postgres['effective_io_concurrency'] == 200 else 'conservative disk'} concurrency from transport and profile.",
         f"Poll every {interval} ms given {reason}.",
-        f"Use {env['GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE']} blocks per range. Slow RPC or heavy handlers reduce it, light NVMe workloads can double it (heavy={heavy}, fast={fast}).",
+        f"Use {env['GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE']} blocks per range. Slow RPC or heavy handlers reduce it. Light NVMe workloads double it only with a declared RPC limit of 2000 or more (heavy={heavy}, fast={fast}, declared limit={limit or 'none'}).",
         f"Allow {env[INGESTOR]} concurrent receipt requests, four per thread or two on slow RPC, capped at 64.",
         f"Budget 16 KB per MiB of RAM for entity caching, capped at 256000 KB for {ram} MiB.",
         "Keep built-in Wasm paths and default write memoization to reuse repeated store operations.",
@@ -286,10 +297,47 @@ def gate(runs, end=END, expected=None):
                         and runs[k]["poi"] == ref["poi"] for k in ("stock", "baseline", "tuned")))
 
 
+def redact(line, secrets_seen):
+    for value in secrets_seen:
+        if value:
+            line = line.replace(value, "[redacted]")
+    line = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"',)]+", "[url]", line)
+    line = re.sub(r"(?i)(authorization|bearer|password|token|secret|api[_-]?key)(\W+)(bearer\s+)?[^\s\"',)]+",
+                  r"\1\2[redacted]", line)
+    line = re.sub(r"[A-Za-z0-9_-]{32,}", "[long value]", line)
+    return "".join(c for c in line if c.isprintable())[:240]
+
+
+def diagnose(root, stderr):
+    """Short redacted cause: the last quickstart error and the last node warning."""
+    try:
+        c = config(root)
+    except (OSError, ValueError):
+        c = {}
+    hidden = (c.get("password"), c.get("rpc"))
+    errors = [x for x in stderr.splitlines() if x.startswith("Error: ")]
+    try:
+        with (root / ".quickstart/node.log").open("rb") as log:
+            log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
+            tail = log.read().decode(errors="replace").splitlines()
+    except OSError:
+        tail = []
+    warnings = [x for x in tail if re.search(r"\b(ERRO|WARN|CRIT)\b", x)]
+    return "; ".join(redact(x, hidden) for x in errors[-1:] + warnings[-1:])
+
+
 def quick(root, action, **extra):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LD_LIBRARY_PATH")}
-    sp.run(["bash", QUICK, action], cwd=root, env={**env, **extra}, check=True,
-           stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=300)
+    # A file, not a pipe: background services must not be able to hold it open.
+    with tempfile.TemporaryFile() as errors:
+        try:
+            sp.run(["bash", QUICK, action], cwd=root, env={**env, **extra}, check=True,
+                   stdout=sp.DEVNULL, stderr=errors, timeout=300)
+        except (sp.CalledProcessError, sp.TimeoutExpired) as error:
+            errors.seek(0)
+            cause = diagnose(root, errors.read().decode(errors="replace"))
+            kind = "timed out" if isinstance(error, sp.TimeoutExpired) else "failed"
+            raise RuntimeError(f"quickstart {action} {kind}" + (f": {cause}" if cause else "")) from None
 
 
 def check_load():
@@ -303,7 +351,9 @@ def check_load():
         except FileNotFoundError:
             flags[name] = "absent"
             continue
-        if not token or not hmac.compare_digest(token, owner):
+        # The host helper writes token=, pid= and started= lines.
+        tokens = [line[6:] for line in owner.splitlines() if line.startswith(b"token=")]
+        if not token or len(tokens) != 1 or not hmac.compare_digest(token, tokens[0]):
             raise RuntimeError("another benchmark owns the host")
         flags[name] = "owned"
     if load[0] > .8 * os.cpu_count():
@@ -616,7 +666,7 @@ def bench(args):
 
 
 def human(args):
-    return sys.stdout.isatty() and not args.json and not os.getenv("CI") and not os.getenv("CODEX_THREAD_ID")
+    return sys.stdout.isatty() and not args.json and not os.getenv("CI")
 
 
 def render(action, result):
