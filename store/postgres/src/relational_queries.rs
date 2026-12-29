@@ -4894,6 +4894,9 @@ impl<'a, Conn> RunQueryDsl<Conn> for FilterQuery<'a> {}
 pub struct ClampRangeQuery<'a> {
     table: &'a Table,
     entity_ids: &'a IdList,
+    /// Per-id end blocks. `None` keeps the single-block statement. A `Some`
+    /// slice is the same length as `entity_ids` and spans more than one block.
+    blocks: Option<&'a [BlockNumber]>,
     br_column: BlockRangeColumn<'a>,
 }
 
@@ -4913,26 +4916,69 @@ impl<'a> ClampRangeQuery<'a> {
             Ok(Self {
                 table,
                 entity_ids,
+                blocks: None,
                 br_column,
             })
         }
+    }
+
+    /// One statement for a chunk whose ids do not all share a block.
+    /// `blocks[i]` is the exclusive end of `entity_ids[i]`.
+    pub fn for_blocks(
+        table: &'a Table,
+        entity_ids: &'a IdList,
+        blocks: &'a [BlockNumber],
+    ) -> Result<Self, StoreError> {
+        if entity_ids.len() != blocks.len() || blocks.is_empty() {
+            return Err(graph::internal_error!(
+                "clamp id list length {} does not match block list length {}",
+                entity_ids.len(),
+                blocks.len()
+            ));
+        }
+        let mut query = Self::new(table, entity_ids, blocks[0])?;
+        query.blocks = Some(blocks);
+        Ok(query)
     }
 }
 
 impl<'a> QueryFragment<Pg> for ClampRangeQuery<'a> {
     fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
-        // update table
-        //    set block_range = int4range(lower(block_range), $block)
-        //  where id in (id1, id2, ..., idN)
-        //    and block_range @> INTMAX
+        // Single block:
+        //   update table
+        //      set block_range = int4range(lower(block_range), $block)
+        //    where id in (id1, id2, ..., idN)
+        //      and block_range @> INTMAX
+        //
+        // Several blocks, one statement:
+        //   update table
+        //      set block_range = int4range(lower(block_range), u.block)
+        //     from unnest($ids, $blocks) as u(id, block)
+        //    where table.id = u.id
+        //      and block_range @> INTMAX
         out.unsafe_to_cache_prepared();
         out.push_sql("update ");
         out.push_sql(self.table.qualified_name.as_str());
         out.push_sql("\n   set ");
-        self.br_column.clamp(&mut out)?;
-        out.push_sql("\n where ");
-
-        id_is_in(self.entity_ids, &mut out)?;
+        if let Some(blocks) = self.blocks {
+            // `u` also exposes `id`, so the table id has to be qualified.
+            out.push_sql(BLOCK_RANGE_COLUMN);
+            out.push_sql(" = int4range(lower(");
+            out.push_identifier(BLOCK_RANGE_COLUMN)?;
+            out.push_sql("), u.block)");
+            out.push_sql("\n  from unnest(");
+            self.entity_ids.push_bind_param(&mut out)?;
+            out.push_sql(", ");
+            out.push_bind_param::<Array<Integer>, _>(blocks)?;
+            out.push_sql(") as u(id, block)");
+            out.push_sql("\n where ");
+            out.push_sql(self.table.qualified_name.as_str());
+            out.push_sql(".id = u.id");
+        } else {
+            self.br_column.clamp(&mut out)?;
+            out.push_sql("\n where ");
+            id_is_in(self.entity_ids, &mut out)?;
+        }
         out.push_sql(" and (");
         self.br_column.latest(&mut out);
         out.push_sql(")");
