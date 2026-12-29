@@ -1,8 +1,9 @@
-"""Read-only quickstart profiler and scratch Gravatar comparison."""
+"""Read-only node profiler and proof-gated scratch comparison."""
 import argparse
 import hashlib
 import json
-import resource
+import base64
+import hmac
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,9 @@ QUICK = Path(__file__).with_name("quickstart.sh").resolve()
 RPC = "https://gateway.tenderly.co/public/mainnet"
 START, END = 6175295, 6179190
 CID = "QmZt322er3sAga3mqrdSodppQLspHuqytwQBYvENt2Jd8H"
+BASE = "Qmbsc6XQWbiv4DfLVfaNciScqYLyDWUYjWzrFBbzzmRsMB"
+BASE_POI = "0xfa2aa85b59c8fecdd6b4873512ab44582b069b7093f23b987a9869c4b58c99a0"
+INGESTOR = "GRAPH_ETHEREUM_BLOCK_INGESTOR_MAX_CONCURRENT_JSON_RPC_CALLS_FOR_TXN_RECEIPTS"
 RELEASE = "ff74de99bc41725fb730f2f33648f93e048569b29e65012c2563058c2ff34389"
 STOCK = "218bb0e23ba00e2ec51b8c5161d944da9768d763b65f91fc2901c4ae22581eaa"
 
@@ -34,6 +38,7 @@ def host(vm):
     ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
     threads = len(os.sched_getaffinity(0))
     memory = ram
+    quota = cap = None
     root = Path("/sys/fs/cgroup")
     path = next((line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
                  if line.startswith("0::")), "/")
@@ -47,50 +52,71 @@ def host(vm):
                 n, *period = limit.read_text().split()
                 if n != "max":
                     if period:
-                        threads = min(threads, max(1, int(n) // int(period[0])))
+                        cores = int(n) / int(period[0])
+                        quota = cores if quota is None else min(quota, cores)
+                        threads = min(threads, max(1, int(cores)))
                     else:
-                        memory = min(memory, int(n) // 1048576)
+                        cap = int(n) if cap is None else min(cap, int(n))
+                        memory = min(memory, cap // 1048576)
     disks = json.loads(sp.check_output(["lsblk", "-Jdn", "-o", "NAME,TYPE,TRAN,ROTA"]))
     devices = [d for d in disks["blockdevices"] if d["type"] == "disk"]
     nvme = bool(devices) and all(d["tran"] == "nvme" and not d["rota"] for d in devices)
+    if vm and (quota is None or quota > 4 or cap is None or cap > 8 * 1024**3):
+        raise RuntimeError("run --vm in a 400% CPU, 8 GiB systemd scope")
     return dict(model=re.search(r"model name\s*:\s*(.*)", cpu)[1],
                 physical_cores=len({(c.get("physical id"), c.get("core id"))
                                     for section in cpu.strip().split("\n\n")
                                     if (c := dict(re.findall(r"^([^:\n]+?)\s*:\s*(.*)$", section, re.M)))}),
                 logical=os.cpu_count(), ram_mb=ram, disks=devices,
-                threads=min(4, threads) if vm else threads,
-                memory_mb=min(8192, memory) if vm else memory,
-                nvme=nvme and not vm, vm_profile=vm)
+                threads=threads,
+                memory_mb=memory,
+                nvme=nvme, vm_profile=vm, cpu_quota=quota, memory_max_bytes=cap)
 
 
-def request(url, data=None):
+def request(url, data=None, quota=None):
     req = urllib.request.Request(url, None if data is None else json.dumps(data).encode(),
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as response:
+        if quota is not None:
+            read_quota(response.headers, quota)
         return response.read()
 
 
+def read_quota(headers, quota):
+    for name, value in headers.items():
+        key = name.lower().removeprefix("x-").replace("rate-limit", "ratelimit")
+        if key in ("ratelimit-limit", "ratelimit-remaining", "ratelimit-reset", "retry-after"):
+            if re.fullmatch(r"[0-9]{1,12}", value):
+                quota[key] = int(value)
+
+
 def probe(url):
-    samples = []
+    samples, quota = [], {}
+    if not url:
+        return dict(status="unavailable", quota="unknown", samples=0, latency_ms=None)
     status = "ok"
     for i in range(2):
         t = time.monotonic()
         try:
-            result = json.loads(request(url, dict(jsonrpc="2.0", id=i, method="eth_chainId", params=[])))
+            result = json.loads(request(url, dict(jsonrpc="2.0", id=i, method="eth_chainId", params=[]), quota))
             if not result.get("result"):
                 status = "rpc error"
                 break
         except urllib.error.HTTPError as e:
+            read_quota(e.headers or {}, quota)
             status = str(e.code)
             break
         except (OSError, ValueError):
             status = "unavailable"
             break
         samples.append(round(1000 * (time.monotonic() - t)))
+        if quota.get("ratelimit-remaining") == 0:
+            status = "quota exhausted"
+            break
         if not i:
             time.sleep(.25)
     return dict(status=status, latency_ms=statistics.median(samples) if samples else None,
-                samples=len(samples), load=os.getloadavg())
+                samples=len(samples), quota=quota or "unknown", load=os.getloadavg())
 
 
 def config(root):
@@ -98,6 +124,11 @@ def config(root):
 
 
 def sql(root, query):
+    if root is None:
+        env = {k: v for k, v in os.environ.items() if k.startswith("PG") or k in ("PATH", "HOME")}
+        env["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=5000"
+        return sp.check_output(["psql", "-XAtw", "-c", query], env=env, text=True,
+                               timeout=15, stderr=sp.DEVNULL).strip()
     c = config(root)
     env = dict(PATH=os.environ["PATH"], PGPASSWORD=c["password"],
                PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000")
@@ -113,7 +144,7 @@ def writes(root):
          from pg_stat_user_tables group by schemaname) t"""))
 
 
-def scan(root, vm=False, rpc=None):
+def scan(root, vm=False, rpc=None, binary=None):
     settings = json.loads(sql(root, """
         select json_object_agg(name,current_setting(name)) from pg_settings
         where name in ('server_version','shared_buffers','work_mem','max_connections',
@@ -127,12 +158,13 @@ def scan(root, vm=False, rpc=None):
          join public.deployment_schemas s using(id) order by d.id) t"""))
     before = writes(root)
     start = time.monotonic()
-    latency = probe(rpc or config(root)["rpc"])
+    latency = probe(rpc if root is None else rpc or config(root)["rpc"])
     time.sleep(1)
     after = writes(root)
     elapsed = time.monotonic() - start
     try:
-        metrics = request("http://127.0.0.1:45440/metrics").decode()
+        endpoint = os.getenv("TUNE_METRICS_URL") if root is None else "http://127.0.0.1:45440/metrics"
+        metrics = request(endpoint).decode() if endpoint else ""
     except OSError:
         metrics = ""
     for row in rows:
@@ -141,6 +173,8 @@ def scan(root, vm=False, rpc=None):
         row["handlers"] = {k: sum(len(s.get("mapping", {}).get(k, [])) for s in sources)
                            for k in ("blockHandlers", "callHandlers", "eventHandlers")}
         row["files"] = sum(s["kind"].startswith("file/") for s in sources)
+        row["ipfs_sources"] = sum(s["kind"] == "file/ipfs" for s in sources)
+        row["ipfs_links"] = len(set(re.findall(r"/ipfs/([a-zA-Z0-9]+)", str(manifest))))
         name = row.pop("name")
         row["writes_per_second"] = round((after.get(name, 0) - before.get(name, 0)) / elapsed, 2)
 
@@ -150,11 +184,44 @@ def scan(root, vm=False, rpc=None):
                        and row["subgraph"] in line)
 
         calls, other = count("eth_call"), count("host_fn")
-        row["eth_call_share"] = calls / (calls + other) if calls + other else None
-        row["share_source"] = "host histograms" if calls + other else "unavailable"
+        linked = sum(float(line.split()[-1]) for line in metrics.splitlines()
+                     if line.startswith("deployment_host_fn_execution_time_count{")
+                     and row["subgraph"] in line and 'host_fn_name="ethereum_call"' in line)
+        if linked:
+            row.update(eth_call_share=linked / other, share_source="estimated from host function counts")
+        elif calls:
+            row.update(eth_call_share=calls / (calls + other), share_source="estimated from call and host histograms")
+        else:
+            row.update(eth_call_share=None, share_source="unavailable")
         row["manifest_available"] = bool(manifest)
+    if binary is None and root is not None:
+        binary = root / "graph-node"
+    code = binary.read_bytes() if binary else b""
     return dict(host=host(vm), postgres=settings, rpc=latency, deployments=rows,
-                native_marker=b"GRAPH_NATIVE_HANDLERS" in (root / "graph-node").read_bytes())
+                native_marker=b"GRAPH_NATIVE_HANDLERS" in code and BASE.encode() in code)
+
+
+def advise(adviser, cpu, ram):
+    task = dict(task="Return only JSON with polling_ms equal to 10000 or 15000 for uncertain RPC.",
+                threads=cpu, memory_mb=ram)
+    if adviser == "ollama":
+        # The local model endpoint never receives endpoints, credentials or manifests.
+        response = request("http://127.0.0.1:11434/api/generate", dict(
+            model=os.environ.get("TUNE_MODEL", ""), stream=False, format="json",
+            prompt=json.dumps(task)))
+        reply = json.loads(response)
+        if not isinstance(reply, dict) or not isinstance(reply.get("response"), str):
+            return None
+        raw = reply["response"]
+    else:
+        raw = sp.check_output([adviser], input=json.dumps(task), text=True, timeout=30,
+                              env={"PATH": os.environ["PATH"], "HOME": str(Path.home())},
+                              stderr=sp.DEVNULL)
+    answer = json.loads(raw)
+    if isinstance(answer, dict) and set(answer) == {"polling_ms"}:
+        value = answer["polling_ms"]
+        if type(value) is int and value in (10000, 15000):
+            return value
 
 
 def decide(profile, adviser=None):
@@ -168,51 +235,76 @@ def decide(profile, adviser=None):
                 or (d["eth_call_share"] or 0) > .25 for d in profile["deployments"])
     interval = 10000 if slow else 5000
     reason = f"RPC {rpc['status']}, median {rpc['latency_ms']} ms"
-    if adviser and rpc["status"] == "unavailable":
-        reply = json.loads(sp.check_output([adviser], input=json.dumps({
-            "task": "Choose polling_ms from 10000 or 15000 for unavailable RPC",
-            "threads": cpu, "memory_mb": ram}), text=True, timeout=30, stderr=sp.DEVNULL))
-        if type(reply.get("polling_ms")) is int and reply["polling_ms"] in (10000, 15000):
-            interval = reply["polling_ms"]
-            reason += ", bounded local adviser choice"
+    if adviser and rpc["status"] in ("unavailable", "rpc error"):
+        try:
+            choice = advise(adviser, cpu, ram)
+            if choice is not None:
+                interval = choice
+                reason += ", bounded local adviser choice"
+        except (ValueError, OSError, sp.SubprocessError):
+            reason += ", adviser failed so retain conservative default"
+    fast = not heavy and not slow and h["nvme"] and not h.get("vm_profile")
     env = {"STORE_CONNECTION_POOL_SIZE": min(max_conn // 4, max(5, cpu * 2), 32),
            "GRAPH_QUERY_CACHE_MAX_MEM": min(1024, ram // 32),
            "ETHEREUM_POLLING_INTERVAL": interval,
-           "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 500 if heavy or slow else 1000,
+           "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 500 if heavy or slow else (2000 if fast else 1000),
+           INGESTOR: min(64, cpu * (2 if slow else 4)),
+           "GRAPH_ENTITY_CACHE_SIZE": min(256000, ram * 16),
            "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true"}
+    native = profile["native_marker"] and bool(profile["deployments"]) and all(
+        d.get("subgraph") == BASE for d in profile["deployments"])
+    if native:
+        env["GRAPH_NATIVE_HANDLERS"] = BASE
     postgres = {"shared_buffers": f"{min(8192, ram // 4)}MB",
                 "work_mem": f"{max(1, min(32, ram // (8 * max_conn)))}MB",
-                "effective_io_concurrency": 200 if h["nvme"] else 16}
+                "effective_io_concurrency": 200 if h["nvme"] and not h.get("vm_profile") else 16}
     reasons = [
         f"Pool capped at 32 and a quarter of {max_conn} connections for {cpu} usable threads.",
         f"Reserve 1/32 of {ram} MiB for query cache (up to 1024), 1/4 for shared buffers (up to 8192).",
         f"Budget work memory across {max_conn} connections and eight operations per connection.",
-        f"Use {'NVMe' if h['nvme'] else 'conservative disk'} concurrency from transport and profile.",
-        f"Poll every {interval} ms given {reason}. Halve the 1000 block range for slow RPC or heavy handlers (heavy={heavy}).",
-        f"Keep write batch memoization for {len(profile['deployments'])} deployments and built-in Wasm paths. "
-        f"Native marker={profile['native_marker']}. No audited native mapping, so leave native handlers unset."]
+        f"Use {'NVMe' if postgres['effective_io_concurrency'] == 200 else 'conservative disk'} concurrency from transport and profile.",
+        f"Poll every {interval} ms given {reason}.",
+        f"Use {env['GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE']} blocks per range. Slow RPC or heavy handlers reduce it, light NVMe workloads can double it (heavy={heavy}, fast={fast}).",
+        f"Allow {env[INGESTOR]} concurrent receipt requests, four per thread or two on slow RPC, capped at 64.",
+        f"Budget 16 KB per MiB of RAM for entity caching, capped at 256000 KB for {ram} MiB.",
+        "Keep built-in Wasm paths and default write memoization to reuse repeated store operations.",
+        "Enable only the audited Base mapping identified in the binary and store." if native else
+        f"Leave native handlers unset. Require both binary markers (found={profile['native_marker']}) and exclusively the audited Base deployment."]
     return dict(env=env, postgres=postgres, reasons=reasons)
 
 
-def gate(runs):
+def gate(runs, end=END, expected=None):
     ref = runs["stock"]
     return bool(re.fullmatch("0x[0-9a-f]{64}", ref["poi"] or "")
                 and re.fullmatch("0x[0-9a-f]{64}", ref["hash"] or "")
-                and all(runs[k]["end"] == END and runs[k]["hash"] == ref["hash"]
+                and (expected is None or ref["poi"] == expected)
+                and all(runs[k]["end"] == end and runs[k]["hash"] == ref["hash"]
                         and runs[k]["poi"] == ref["poi"] for k in ("stock", "baseline", "tuned")))
 
 
 def quick(root, action, **extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GRAPH_", "RPC_URL", "STORE_CONNECTION_POOL_SIZE"))}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LD_LIBRARY_PATH")}
     sp.run(["bash", QUICK, action], cwd=root, env={**env, **extra}, check=True,
            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=300)
 
 
 def check_load():
     load = os.getloadavg()
-    if (Path.home() / "orchestra/state/bench-exclusive").exists() or load[0] > .8 * os.cpu_count():
+    state = Path.home() / "orchestra/state"
+    flags = {}
+    token = os.getenv("BENCH_EXCLUSIVE_TOKEN", "").encode()
+    for name in ("bench-exclusive", "codspeed-bench/bench-exclusive"):
+        try:
+            owner = (state / name).read_bytes().strip()
+        except FileNotFoundError:
+            flags[name] = "absent"
+            continue
+        if not token or not hmac.compare_digest(token, owner):
+            raise RuntimeError("another benchmark owns the host")
+        flags[name] = "owned"
+    if load[0] > .8 * os.cpu_count():
         raise RuntimeError("benchmark host busy")
-    return load
+    return dict(average=load, exclusive=flags)
 
 
 def digest(binary):
@@ -223,17 +315,61 @@ def head(root):
     return sql(root, "select block_number||':'||encode(block_hash,'hex')||':'||entity_count from subgraphs.head")
 
 
+def unixfs_cid(data):
+    """Kubo CIDv0 for a single UnixFS file chunk, as in the Base fixture."""
+    if len(data) > 262144:
+        raise ValueError("multi-chunk fixture")
+
+    def varint(n):
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + varint(n >> 7)
+
+    file = b"\x08\x02\x12" + varint(len(data)) + data + b"\x18" + varint(len(data))
+    node = b"\x0a" + varint(len(file)) + file
+    n = int.from_bytes(b"\x12\x20" + hashlib.sha256(node).digest(), "big")
+    cid = ""
+    while n:
+        n, index = divmod(n, 58)
+        cid = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[index] + cid
+    return cid
+
+
+def base_fixture(directory):
+    manifest = (directory / BASE).read_text()
+    files = {}
+    for cid in {BASE, *re.findall(r"/ipfs/(Qm\w{44})", manifest)}:
+        data = (directory / cid).read_bytes()
+        if unixfs_cid(data) != cid:
+            raise RuntimeError("fixture CID mismatch")
+        files[cid] = data
+    # The field proof is for the derived, pre-graft manifest. Never serve
+    # changed bytes under the audited deployment's CID.
+    derived = re.sub(r"(?m)^graft:\n(?:  .*\n)+", "", manifest)
+    derived = derived.replace("  - grafting\n", "").encode()
+    deployment = unixfs_cid(derived)
+    files[deployment] = derived
+    return deployment, dict(files={k: base64.b64encode(v).decode() for k, v in files.items()},
+                            sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
+
+
+def window(root):
+    path = root / ".quickstart/tune-window.json"
+    return json.loads(path.read_text()) if path.exists() else dict(deployment=CID, end=END)
+
+
 def proof(root):
     number, block, entities = head(root).split(":")
-    if int(number) != END:
+    target = window(root)
+    if int(number) != target["end"]:
         raise RuntimeError("unexpected head")
-    query = f'{{proofOfIndexing(subgraph:"{CID}",blockNumber:{END},blockHash:"0x{block}")}}'
+    query = f'{{proofOfIndexing(subgraph:"{target["deployment"]}",blockNumber:{number},blockHash:"0x{block}")}}'
     result = json.loads(request("http://127.0.0.1:45430/graphql", {"query": query}))
     return dict(end=int(number), hash="0x" + block, entities=int(entities),
                 poi=result["data"]["proofOfIndexing"])
 
 
 def snapshot(root):
+    if window(root)["deployment"] != CID:
+        return proof(root)
     data = json.loads(request("http://127.0.0.1:45400/subgraphs/name/quickstart", {
         "query": "{ gravatars(first:1000, orderBy:id) { id owner displayName imageUrl } }"}))
     if data.get("errors") or not data["data"]["gravatars"]:
@@ -242,27 +378,63 @@ def snapshot(root):
         json.dumps(data["data"], sort_keys=True).encode()).hexdigest())
 
 
+def pg_settings(root):
+    return json.loads(sql(root, """
+        select json_object_agg(name,setting) from pg_settings
+        where name in ('shared_buffers','work_mem','effective_io_concurrency')"""))
+
+
 def rollback(root):
-    if not (root / ".tune-scratch").exists():
-        raise ValueError("not a tune scratch directory")
+    original = config(root).get("tune_pg")
     before = snapshot(root)
     if not (root / "graph-node.stock").exists():
         quick(root, "prepare-rollback")
-    load = check_load()
+    timed = (root / ".tune-scratch").exists()
+    load = check_load() if timed else None
     start = time.monotonic()
     quick(root, "rollback")
     seconds = time.monotonic() - start
     after = snapshot(root)
+    restored = pg_settings(root)
+    if original and original != restored:
+        raise RuntimeError("Postgres rollback verification failed")
     if before != after or not after["poi"] or digest(root / "graph-node") != STOCK:
         raise RuntimeError("rollback verification failed")
-    return dict(seconds=seconds, load=load, final_load=check_load(), before=before, after=after)
+    result = dict(before=before, after=after, postgres=restored)
+    if timed:
+        result.update(seconds=seconds, load=load, final_load=check_load())
+    return result
 
 
-def replay(root, binary, stock, url, env):
+def tune_pg(root, settings):
+    state = root / ".quickstart"
+    c = config(root)
+    c["tune_pg"] = pg_settings(root)
+    write(state / "config.json", c)
+    with (state / "pg/postgresql.conf").open("a") as out:
+        out.write("\ninclude = 'tune.conf'\n")
+    (state / "pg/tune.conf").write_text("".join(f"{k} = {v}\n" for k, v in settings.items()))
+    sp.run([Path(c["pgbin"]) / "pg_ctl", "-D", state / "pg", "-l", state / "postgres.log",
+            "-m", "fast", "-w", "restart"], check=True, stdout=sp.DEVNULL,
+           env={"PATH": os.environ["PATH"]}, timeout=90)
+    actual = pg_settings(root)
+    expected = dict(shared_buffers=str(int(settings["shared_buffers"][:-2]) * 128),
+                    work_mem=str(int(settings["work_mem"][:-2]) * 1024),
+                    effective_io_concurrency=str(settings["effective_io_concurrency"]))
+    if actual != expected:
+        raise RuntimeError("scratch Postgres did not apply plan")
+
+
+def replay(root, binary, stock, url, plan, target, fixture):
+    env = plan["env"] if plan else {}
     root.mkdir(mode=0o700)
     state = root / ".quickstart"
     state.mkdir()
-    write(state / "config.json", dict(password=secrets.token_hex(16), rpc=url))
+    write(state / "config.json", dict(password=secrets.token_hex(16), rpc=url,
+                                      tune_network="base" if fixture else "mainnet"))
+    if fixture:
+        write(state / "tune-window.json", target)
+        write(state / "fixture.json", fixture)
     (root / ".tune-scratch").touch()
     shutil.copy(binary, root / "graph-node")
     shutil.copy(stock, root / "graph-node.stock")
@@ -273,6 +445,8 @@ def replay(root, binary, stock, url, env):
                            + 'exec ./release "$@"\n')
         wrapper.chmod(0o700)
     quick(root, "postgres")
+    if plan:
+        tune_pg(root, plan["postgres"])
     quick(root, "node")
     pid = config(root)["node"]["pid"]
     lsn = sql(root, "select pg_current_wal_insert_lsn()")
@@ -283,11 +457,11 @@ def replay(root, binary, stock, url, env):
     elapsed = time.monotonic() - t
     rss = int(re.search(r"VmHWM:\s*(\d+)", Path(f"/proc/{pid}/status").read_text())[1])
     wal = int(sql(root, f"select pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'{lsn}')"))
-    return dict(seconds=elapsed, blocks_s=(END - START + 1) / elapsed, peak_kib=rss,
-                wal_bytes=wal, load=load, final_load=check_load(), **proof(root))
+    return dict(seconds=elapsed, blocks_s=(target["end"] - target["start"] + 1) / elapsed, peak_kib=rss,
+                wal_bytes=wal, postgres=pg_settings(root), load=load, final_load=check_load(), **proof(root))
 
 
-def proxy():
+def proxy(rpc, end):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread, Lock
 
@@ -308,11 +482,11 @@ def proxy():
                         self.server.total += 1
                         self.server.calls += item["method"] == "eth_call"
                     if item["method"] == "eth_blockNumber":
-                        answer = dict(jsonrpc="2.0", id=item["id"], result=hex(END))
+                        answer = dict(jsonrpc="2.0", id=item["id"], result=hex(end))
                     else:
                         if item["method"] == "eth_getBlockByNumber" and item["params"][0] == "latest":
-                            item["params"][0] = hex(END)
-                        answer = json.loads(request(RPC, item))
+                            item["params"][0] = hex(end)
+                        answer = json.loads(request(rpc, item))
                     answers.append(answer)
                 body = json.dumps(answers if batch else answers[0]).encode()
                 self.send_response(200)
@@ -338,18 +512,22 @@ def bench(args):
     binary, stock = args.binary.resolve(), args.stock.resolve()
     if digest(binary) != RELEASE or digest(stock) != STOCK:
         raise ValueError("binary digest")
-    check_load()
+    load = check_load()
+    limits = host(args.vm)
+    rpc = os.getenv("TUNE_RPC_URL", RPC)
+    target = dict(start=START, end=END, deployment=CID, expected=None)
+    fixture = None
+    if args.base_fixture:
+        deployment, fixture = base_fixture(args.base_fixture)
+        target = dict(start=25350988, end=25352987, deployment=deployment,
+                      source=BASE, expected=BASE_POI)
+        rpc = os.environ["TUNE_RPC_URL"]
     out = args.output.resolve()
     out.mkdir(mode=0o700)
-    if args.vm:
-        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        limit = 8 * 1024**3
-        resource.setrlimit(resource.RLIMIT_AS, (min(soft, limit) if soft >= 0 else limit, hard))
-        os.environ["MALLOC_ARENA_MAX"] = "2"
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:4])
-    server = proxy()
+    server = proxy(rpc, target["end"])
     url = f"http://127.0.0.1:{server.server_port}"
-    receipt = dict(start=START, deployment=CID, runs={}, bench_exclusive=False, accepted=False)
+    receipt = dict(**target, runs={}, bench_exclusive=load["exclusive"], accepted=False,
+                   host=limits, io_priority=sp.check_output(["ionice"], text=True).strip())
     plan = None
     try:
         for name in ("baseline", "stock", "tuned"):
@@ -357,12 +535,12 @@ def bench(args):
             root = out / name
             try:
                 receipt["runs"][name] = replay(root, stock if name == "stock" else binary,
-                                               stock, url, plan["env"] if name == "tuned" else {})
+                                               stock, url, plan if name == "tuned" else None, target, fixture)
                 write(out / "receipt.json", receipt)
                 if name == "baseline":
                     if server.limited:
                         raise RuntimeError("rate limited")
-                    profile = scan(root, args.vm, RPC)
+                    profile = scan(root, args.vm, rpc)
                     with server.lock:
                         if len(profile["deployments"]) == 1 and server.total:
                             profile["deployments"][0].update(
@@ -374,9 +552,8 @@ def bench(args):
                     plan = decide(profile, args.adviser)
                     write(out / "plan.json", plan)
                 if name == "tuned":
-                    receipt["accepted"] = gate(receipt["runs"])
-                    receipt["rollback"] = json.loads(sp.check_output(
-                        [sys.executable, Path(__file__).resolve(), "rollback"], cwd=root))
+                    receipt["accepted"] = gate(receipt["runs"], target["end"], target["expected"])
+                    receipt["rollback"] = rollback(root)
                     write(out / "receipt.json", receipt)
             finally:
                 if (root / ".quickstart/config.json").exists():
@@ -396,23 +573,32 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("scan", "decide", "bench", "rollback"):
         sub = commands.add_parser(name)
+        if name == "scan":
+            sub.add_argument("--external", action="store_true", help="use libpq PG variables and TUNE_METRICS_URL")
+            sub.add_argument("--binary", type=Path)
         if name in ("scan", "bench"):
             sub.add_argument("--vm", action="store_true")
         if name in ("decide", "bench"):
-            sub.add_argument("--adviser", help="trusted local model executable")
+            sub.add_argument("--adviser", default=os.getenv("TUNE_ADVISER"), help="trusted local model executable")
         if name == "decide":
             sub.add_argument("profile", type=Path)
         if name == "bench":
+            sub.add_argument("--base-fixture", type=Path, help="directory of CID-named Base IPFS files")
             for key in ("binary", "stock", "output"):
                 sub.add_argument("--" + key, type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
+    if getattr(args, "vm", False) and not os.getenv("TUNE_IN_SCOPE"):
+        os.environ["TUNE_IN_SCOPE"] = "1"
+        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-p", "CPUQuota=400%",
+                                 "-p", "MemoryMax=8G", "ionice", "-c", "3",
+                                 sys.executable, *sys.argv])
     if args.action == "bench":
         bench(args)
     elif args.action == "decide":
         print(json.dumps(decide(json.loads(args.profile.read_text()), args.adviser), indent=2))
     else:
-        print(json.dumps(scan(Path.cwd(), args.vm) if args.action == "scan" else rollback(Path.cwd()), indent=2))
+        print(json.dumps(scan(None if args.external else Path.cwd(), args.vm, os.getenv("TUNE_RPC_URL"), args.binary) if args.action == "scan" else rollback(Path.cwd()), indent=2))
 
 
 if __name__ == "__main__":

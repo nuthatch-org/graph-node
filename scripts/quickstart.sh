@@ -25,6 +25,13 @@ HTTP, ADMIN, INDEX, METRICS, MANAGER, IPFS = 45400, 45420, 45430, 45440, 45450, 
 QUERY = "{ gravatars(first: 10, orderBy: id, orderDirection: asc) { id owner displayName imageUrl } _meta { block { number } deployment hasIndexingErrors } }"
 END = 6179190
 
+# Only tune scratch clusters carry an alternate replay window.
+window = state / "tune-window.json"
+if window.exists():
+    replay = json.loads(window.read_text())
+    CID, END = replay["deployment"], replay["end"]
+    QUERY = "{ _meta { block { number } deployment hasIndexingErrors } }"
+
 def fail(msg):
     print("Error: " + msg, file=sys.stderr)
     raise SystemExit(1)
@@ -223,6 +230,8 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), H).serve_forever()
 """
 
 def payload():
+    if window.exists():
+        return json.loads((state / "fixture.json").read_text())
     raw = script.read_text()
     marker = "\n__QUICKSTART_PAYLOAD__\n"
     if marker not in raw:
@@ -234,7 +243,7 @@ def launch(c, binary):
     env = clean_env()
     env.update({
         "POSTGRES_URL": f"postgresql://graph:{c['password']}@127.0.0.1:{PG}/graph",
-        "ETHEREUM_RPC": "mainnet:" + c["rpc"],
+        "ETHEREUM_RPC": c.get("tune_network", "mainnet") + ":" + c["rpc"],
         "ETHEREUM_REORG_THRESHOLD": "10",
         "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": "1000",
         "ETHEREUM_POLLING_INTERVAL": "5000",
@@ -297,7 +306,7 @@ def query_step():
             m = d.get("_meta") or {}
             if m.get("hasIndexingErrors"):
                 fail("subgraph has indexing errors; see .quickstart/node.log")
-            if d.get("gravatars") and m.get("block", {}).get("number", 0) >= END:
+            if (window.exists() or d.get("gravatars")) and m.get("block", {}).get("number", 0) >= END:
                 print(json.dumps(last, indent=2))
                 (state / "result.json").write_text(json.dumps(last, indent=2))
                 return
@@ -333,6 +342,13 @@ def rollback():
     if not stock.exists() or digest(stock) != STOCK_SHA:
         fail("prepare rollback first to download and verify stock graph-node")
     stop_process(c, "node")
+    # Remove only the overrides installed by tune, preserving the original cluster.
+    if c.get("tune_pg"):
+        (state / "pg/tune.conf").write_text("")
+        run([Path(c["pgbin"]) / "pg_ctl", "-D", state / "pg", "-l", state / "postgres.log",
+             "-m", "fast", "-w", "restart"], env=clean_env(), stdout=sp.DEVNULL)
+        del c["tune_pg"]
+        save(c)
     previous = root / "graph-node.bloodrust"
     if not previous.exists():
         os.link(root / "graph-node", previous)

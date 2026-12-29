@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from tune import decide, gate, END
+from tune import decide, gate, END, INGESTOR, BASE, BASE_POI, check_load, probe, rollback
 
 
 class TuneTests(unittest.TestCase):
@@ -17,6 +17,7 @@ class TuneTests(unittest.TestCase):
         self.assertEqual(result["env"], {
             "STORE_CONNECTION_POOL_SIZE": 8, "ETHEREUM_POLLING_INTERVAL": 5000,
             "GRAPH_QUERY_CACHE_MAX_MEM": 256, "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 1000,
+            INGESTOR: 16, "GRAPH_ENTITY_CACHE_SIZE": 131072,
             "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true"})
         self.assertEqual(result["postgres"], dict(shared_buffers="2048MB", work_mem="5MB",
                                                   effective_io_concurrency=16))
@@ -50,3 +51,64 @@ class TuneTests(unittest.TestCase):
         for change in (dict(end=END-1), dict(hash="0x"+"3"*64), dict(poi="0x"+"4"*64), dict(poi=None)):
             self.assertFalse(gate({**runs, "tuned": {**runs["tuned"], **change}}))
         self.assertFalse(gate({k: {**v, "poi": None} for k, v in runs.items()}))
+
+    def test_native_scope(self):
+        target = dict(subgraph=BASE, handlers=dict(callHandlers=0, blockHandlers=0), eth_call_share=None)
+        self.profile["deployments"] = [target]
+        self.assertEqual(decide(self.profile)["env"]["GRAPH_NATIVE_HANDLERS"], BASE)
+        self.profile["native_marker"] = False
+        self.assertNotIn("GRAPH_NATIVE_HANDLERS", decide(self.profile)["env"])
+        self.profile["native_marker"] = True
+        self.profile["deployments"].append(dict(target, subgraph="derived"))
+        self.assertNotIn("GRAPH_NATIVE_HANDLERS", decide(self.profile)["env"])
+
+    def test_field_proof(self):
+        runs = {k: dict(end=25352987, hash="0x"+"1"*64, poi=BASE_POI)
+                for k in ("stock", "baseline", "tuned")}
+        self.assertTrue(gate(runs, 25352987, BASE_POI))
+        self.assertFalse(gate(runs, 25352987, "0x"+"2"*64))
+
+    @patch("tune.os.getloadavg", return_value=(0, 0, 0))
+    @patch.dict("tune.os.environ", BENCH_EXCLUSIVE_TOKEN="local")
+    @patch("tune.Path.read_bytes")
+    def test_flags(self, read, load):
+        read.side_effect = [FileNotFoundError(), b"foreign"]
+        with self.assertRaises(RuntimeError):
+            check_load()
+        read.side_effect = [b"local\n", FileNotFoundError()]
+        self.assertEqual(list(check_load()["exclusive"].values()), ["owned", "absent"])
+        read.side_effect = [b"foreign"]
+        with self.assertRaises(RuntimeError):
+            check_load()
+
+    @patch("tune.request")
+    def test_local_model(self, request):
+        self.profile["rpc"]["status"] = "rpc error"
+        for answer, expected in [('{"polling_ms":15000}', 15000), ('false', 10000),
+                                 ('{"polling_ms":15000,"other":true}', 10000), ('bad', 10000)]:
+            import json
+            request.return_value = json.dumps(dict(response=answer))
+            self.assertEqual(decide(self.profile, "ollama")["env"]["ETHEREUM_POLLING_INTERVAL"], expected)
+
+    @patch("tune.urllib.request.urlopen")
+    def test_quota(self, urlopen):
+        import urllib.error
+        urlopen.side_effect = urllib.error.HTTPError("", 429, "", {
+            "X-RateLimit-Limit": "60", "Retry-After": "5", "X-RateLimit-Reset": "private"}, None)
+        self.assertEqual(probe("https://example.invalid")["quota"], {"ratelimit-limit": 60, "retry-after": 5})
+        urlopen.assert_called_once()
+
+    @patch("tune.pg_settings", return_value={"work_mem": "4096"})
+    @patch("tune.digest")
+    @patch("tune.quick")
+    @patch("tune.snapshot", return_value={"poi": BASE_POI})
+    @patch("tune.config", return_value={"tune_pg": {"work_mem": "4096"}})
+    def test_operator_rollback(self, config, snapshot, quick, digest, settings):
+        from tune import STOCK, Path
+        digest.return_value = STOCK
+        root = Path("missing-demo")
+        rollback(root)
+        self.assertEqual([call.args[1] for call in quick.call_args_list], ["prepare-rollback", "rollback"])
+        settings.return_value = {"work_mem": "5120"}
+        with self.assertRaises(RuntimeError):
+            rollback(root)
