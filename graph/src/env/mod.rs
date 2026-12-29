@@ -164,17 +164,15 @@ pub struct EnvVars {
     /// Set by the flag `GRAPH_ENABLE_SELECT_BY_SPECIFIC_ATTRIBUTES`. On by
     /// default.
     pub enable_select_by_specific_attributes: bool,
-    /// Experimental feature.
-    ///
-    /// Set the flag `GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION`. Off by default.
+    /// Defer nonessential attribute indexes until the deployment nears head.
+    /// Set `GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION=false` for eager creation.
     pub postpone_attribute_index_creation: bool,
     /// When a subgraph gets within this many blocks of the chain head,
-    /// create any indexes whose creation was postponed. Only has an effect
-    /// when `postpone_attribute_index_creation` is set.
+    /// create any indexes whose creation was postponed.
     ///
     /// Set by the environment variable
     /// `GRAPH_POSTPONE_INDEXES_CREATION_THRESHOLD`. The default value is
-    /// 10000.
+    /// 10, matching the runner's catch-up distance.
     pub postpone_indexes_creation_threshold: BlockNumber,
     /// Verbose logging of mapping inputs.
     ///
@@ -346,8 +344,7 @@ impl EnvVars {
             subgraph_error_retry_ceil: Duration::from_secs(inner.subgraph_error_retry_ceil_in_secs),
             subgraph_error_retry_jitter: inner.subgraph_error_retry_jitter,
             enable_select_by_specific_attributes: inner.enable_select_by_specific_attributes.0,
-            postpone_attribute_index_creation: inner.postpone_attribute_index_creation.0
-                || cfg!(debug_assertions),
+            postpone_attribute_index_creation: inner.postpone_attribute_index_creation.0,
             postpone_indexes_creation_threshold: inner.postpone_indexes_creation_threshold,
             log_trigger_data: inner.log_trigger_data.0,
             explorer_ttl: Duration::from_secs(inner.explorer_ttl_in_secs),
@@ -551,9 +548,9 @@ struct Inner {
     subgraph_error_retry_jitter: f64,
     #[envconfig(from = "GRAPH_ENABLE_SELECT_BY_SPECIFIC_ATTRIBUTES", default = "true")]
     enable_select_by_specific_attributes: EnvVarBoolean,
-    #[envconfig(from = "GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION", default = "false")]
+    #[envconfig(from = "GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION", default = "true")]
     postpone_attribute_index_creation: EnvVarBoolean,
-    #[envconfig(from = "GRAPH_POSTPONE_INDEXES_CREATION_THRESHOLD", default = "10000")]
+    #[envconfig(from = "GRAPH_POSTPONE_INDEXES_CREATION_THRESHOLD", default = "10")]
     postpone_indexes_creation_threshold: i32,
     #[envconfig(from = "GRAPH_LOG_TRIGGER_DATA", default = "false")]
     log_trigger_data: EnvVarBoolean,
@@ -684,4 +681,18 @@ where
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+#[test]
+fn attribute_indexes_default_to_catch_up() {
+    let defaults = Inner::init_from_hashmap(&Default::default()).unwrap();
+    assert!(defaults.postpone_attribute_index_creation.0);
+    assert_eq!(defaults.postpone_indexes_creation_threshold, 10);
+
+    let eager = Inner::init_from_hashmap(&std::collections::HashMap::from([(
+        "GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION".into(),
+        "false".into(),
+    )]))
+    .unwrap();
+    assert!(!eager.postpone_attribute_index_creation.0);
 }

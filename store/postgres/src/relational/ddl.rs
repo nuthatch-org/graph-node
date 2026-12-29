@@ -418,7 +418,7 @@ impl Table {
     ) -> fmt::Result {
         self.create_table(out)?;
         for idx in self.indexes(schema)? {
-            if !idx.to_postpone() {
+            if !ENV_VARS.postpone_attribute_index_creation || !idx.to_postpone() {
                 writeln!(out, "{};", creat.to_sql(&idx)?)?;
             }
         }

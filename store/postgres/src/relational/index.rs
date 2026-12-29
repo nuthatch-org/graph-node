@@ -1,6 +1,5 @@
 //! Parse Postgres index definition into a form that is meaningful for us.
 use anyhow::{Error, anyhow};
-use graph::env::ENV_VARS;
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 
@@ -639,11 +638,9 @@ impl CreateIndex {
         false
     }
 
+    /// Classify by shape even if eager creation is enabled now. A deployment
+    /// may have been started with deferral enabled before a restart.
     pub fn to_postpone(&self) -> bool {
-        if !ENV_VARS.postpone_attribute_index_creation {
-            return false;
-        }
-
         fn has_prefix(s: &str, prefix: &str) -> bool {
             s.starts_with(prefix)
                 || s.ends_with("\"") && s.starts_with(format!("\"{}", prefix).as_str())

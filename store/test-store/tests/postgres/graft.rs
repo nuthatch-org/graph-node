@@ -1048,3 +1048,40 @@ fn late_build_rebuilds_invalid_index() {
         Ok(())
     })
 }
+
+#[test]
+fn deferred_indexes_survive_restart_and_reverts() {
+    run_test(|store, loc| async move {
+        let before = find_entities(&store, &loc).await;
+        let writable = store
+            .cheap_clone()
+            .writable(LOGGER.clone(), loc.id, Arc::new(Vec::new()))
+            .await?;
+        // Run deployment startup again with data already persisted mid-sync.
+        writable.start_subgraph_deployment(&LOGGER).await?;
+        assert!(!store.postponed_indexes_created(&loc).await?);
+        assert!(postponed_attr_indexes(&store, &loc, USER).await?.is_empty());
+        assert_eq!(before, find_entities(&store, &loc).await);
+
+        writable
+            .revert_block_operations(BLOCKS[1].clone(), FirehoseCursor::None)
+            .await?;
+        writable.flush().await?;
+        let reverted = find_entities(&store, &loc).await;
+        assert_ne!(before.0, reverted.0);
+        assert_eq!(before.1, reverted.1);
+
+        build_postponed_indexes(&store, &loc).await?;
+        let indexes = postponed_attr_indexes(&store, &loc, USER).await?;
+        assert!(indexes.iter().any(|name| name.ends_with("_user_name")));
+        assert_eq!(reverted, find_entities(&store, &loc).await);
+
+        writable
+            .revert_block_operations(BLOCKS[0].clone(), FirehoseCursor::None)
+            .await?;
+        writable.flush().await?;
+        assert_eq!(1, find_entities(&store, &loc).await.0.len());
+        assert_eq!(indexes, postponed_attr_indexes(&store, &loc, USER).await?);
+        Ok(())
+    })
+}
