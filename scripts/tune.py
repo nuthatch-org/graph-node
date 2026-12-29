@@ -347,7 +347,7 @@ def check_load():
     token = os.getenv("BENCH_EXCLUSIVE_TOKEN", "").encode()
     for name in ("bench-exclusive", "codspeed-bench/bench-exclusive"):
         try:
-            owner = (state / name).read_bytes().strip()
+            owner = (state / name).read_bytes()
         except FileNotFoundError:
             flags[name] = "absent"
             continue

@@ -114,7 +114,7 @@ class TuneTests(unittest.TestCase):
         def flag(token):
             return b"token=" + token + b"\npid=123\nstarted=1798550000\n"
 
-        for other in (flag(b"foreign"), flag(b"local-2"), flag(b"loca"), b"local\n",
+        for other in (flag(b"foreign"), flag(b"local-2"), flag(b"loca"), b"token=local \n", b"local\n",
                       b"pid=123\nstarted=1\n", flag(b"foreign") + flag(b"local")):
             read.side_effect = [other]
             with self.assertRaises(RuntimeError):
