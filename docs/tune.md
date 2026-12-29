@@ -129,17 +129,19 @@ service files or manages external processes.
 
 Run `python3 -m unittest discover -s scripts -p test_tune.py` from the checkout.
 
-## Earlier Gravatar measurements (before scratch PostgreSQL tuning)
+## Gravatar measurements
 
-These historical runs used affinity and a per-process limit for the constrained profile. Measured on 2026-12-29 with PostgreSQL 17.12 and v0.45.0-bloodrust.2.
-Each receipt includes wall time, peak RSS, WAL bytes, load averages and rollback
-snapshots. The exclusive marker was absent. All six proofs matched at 6179190.
+Measured on 2026-12-29 with PostgreSQL 17.12 and v0.45.0-bloodrust.2, one run
+per cell, with the exclusive marker owned by the benchmark. The constrained
+profile ran in the `--vm` scope. Each receipt includes wall time, peak RSS, WAL
+bytes, load averages and rollback snapshots. The host was not idle: the
+1 minute load was 9.4 to 12.0 on 32 threads. All six proofs matched at 6179190.
 
 | Profile | Baseline blocks/s | Tuned blocks/s | Stock blocks/s | Rollback seconds |
 | --- | ---: | ---: | ---: | ---: |
-| [ThinkPad](tune/thinkpad/receipt.json) | 440.14 | 416.23 | 440.00 | 0.616 |
-| [Constrained](tune/constrained/receipt.json) | 416.79 | 440.38 | 440.48 | 0.515 |
+| [ThinkPad](tune/thinkpad/receipt.json) | 435.12 | 434.93 | 432.71 | 1.168 |
+| [Constrained](tune/constrained/receipt.json) | 409.80 | 407.70 | 403.54 | 1.468 |
 
-Inferred from the mixed results, there is no consistent speedup here.
-The [ThinkPad plan](tune/thinkpad/plan.json) has a larger pool and cache
+Inferred from single loaded runs with differences near 1%, there is no speedup
+here. The [ThinkPad plan](tune/thinkpad/plan.json) has a larger pool and cache
 than the [constrained plan](tune/constrained/plan.json).

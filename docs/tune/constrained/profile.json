@@ -9,6 +9,8 @@
         "callHandlers": 0,
         "eventHandlers": 2
       },
+      "ipfs_links": 3,
+      "ipfs_sources": 0,
       "manifest_available": true,
       "share_source": "single deployment RPC requests including ingestion",
       "subgraph": "QmZt322er3sAga3mqrdSodppQLspHuqytwQBYvENt2Jd8H",
@@ -16,6 +18,7 @@
     }
   ],
   "host": {
+    "cpu_quota": 4.0,
     "disks": [
       {
         "name": "nvme0n1",
@@ -25,9 +28,10 @@
       }
     ],
     "logical": 32,
+    "memory_max_bytes": 8589934592,
     "memory_mb": 8192,
     "model": "13th Gen Intel(R) Core(TM) i9-13980HX",
-    "nvme": false,
+    "nvme": true,
     "physical_cores": 24,
     "ram_mb": 63967,
     "threads": 4,
@@ -46,12 +50,13 @@
     "work_mem": "4MB"
   },
   "rpc": {
-    "latency_ms": 97.5,
+    "latency_ms": 100.5,
     "load": [
-      4.98828125,
-      9.88720703125,
-      10.80908203125
+      10.5830078125,
+      6.71826171875,
+      5.75830078125
     ],
+    "quota": "unknown",
     "samples": 2,
     "status": "ok"
   }
