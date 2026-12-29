@@ -45,6 +45,9 @@ those.
   The maximum number of concurrent requests made against Ethereum for
   requesting transaction receipts during block ingestion.
   Defaults to 1,000.
+- `GRAPH_ETHEREUM_BLOCK_INGESTOR_ANCESTOR_PREFETCH`: How many missing ancestor
+  blocks the block ingestor fetches concurrently. Blocks are still stored one at
+  a time and in the same order. Set to 0 or 1 to disable. Defaults to 4.
 - `GRAPH_ETHEREUM_FETCH_TXN_RECEIPTS_IN_BATCHES`: Set to `true` to
   disable fetching receipts from the Ethereum node concurrently during
   block ingestion. This will use fewer, batched requests. This is always set to `true`
