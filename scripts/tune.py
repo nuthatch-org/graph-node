@@ -123,6 +123,10 @@ def config(root):
     return json.loads((root / ".quickstart/config.json").read_text())
 
 
+def port(root, default):
+    return default + 1000 if (root / ".tune-scratch").exists() else default
+
+
 def sql(root, query):
     if root is None:
         env = {k: v for k, v in os.environ.items() if k.startswith("PG") or k in ("PATH", "HOME")}
@@ -133,7 +137,7 @@ def sql(root, query):
     env = dict(PATH=os.environ["PATH"], PGPASSWORD=c["password"],
                PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000")
     return sp.check_output([Path(c["pgbin"]) / "psql", "-XAtw", "-h", "127.0.0.1",
-                            "-p", "55441", "-U", "graph", "-d", "graph", "-c", query],
+                            "-p", str(port(root, 55441)), "-U", "graph", "-d", "graph", "-c", query],
                            env=env, text=True, stderr=sp.DEVNULL).strip()
 
 
@@ -163,7 +167,7 @@ def scan(root, vm=False, rpc=None, binary=None):
     after = writes(root)
     elapsed = time.monotonic() - start
     try:
-        endpoint = os.getenv("TUNE_METRICS_URL") if root is None else "http://127.0.0.1:45440/metrics"
+        endpoint = os.getenv("TUNE_METRICS_URL") if root is None else f"http://127.0.0.1:{port(root, 45440)}/metrics"
         metrics = request(endpoint).decode() if endpoint else ""
     except OSError:
         metrics = ""
@@ -356,25 +360,29 @@ def window(root):
     return json.loads(path.read_text()) if path.exists() else dict(deployment=CID, end=END)
 
 
-def proof(root):
-    number, block, entities = head(root).split(":")
+def proof(root, pinned=None):
+    if pinned:
+        number, block, entities = pinned["end"], pinned["hash"][2:], pinned["entities"]
+    else:
+        number, block, entities = head(root).split(":")
     target = window(root)
-    if int(number) != target["end"]:
+    if (root / ".tune-scratch").exists() and int(number) != target["end"]:
         raise RuntimeError("unexpected head")
     query = f'{{proofOfIndexing(subgraph:"{target["deployment"]}",blockNumber:{number},blockHash:"0x{block}")}}'
-    result = json.loads(request("http://127.0.0.1:45430/graphql", {"query": query}))
+    result = json.loads(request(f"http://127.0.0.1:{port(root, 45430)}/graphql", {"query": query}))
     return dict(end=int(number), hash="0x" + block, entities=int(entities),
                 poi=result["data"]["proofOfIndexing"])
 
 
-def snapshot(root):
+def snapshot(root, pinned=None):
     if window(root)["deployment"] != CID:
         return proof(root)
-    data = json.loads(request("http://127.0.0.1:45400/subgraphs/name/quickstart", {
-        "query": "{ gravatars(first:1000, orderBy:id) { id owner displayName imageUrl } }"}))
+    block = proof(root, pinned)
+    data = json.loads(request(f"http://127.0.0.1:{port(root, 45400)}/subgraphs/name/quickstart", {
+        "query": "{ gravatars(first:1000, orderBy:id, block:{number:%d}) { id owner displayName imageUrl } }" % block["end"]}))
     if data.get("errors") or not data["data"]["gravatars"]:
         raise RuntimeError("empty snapshot")
-    return dict(**proof(root), result_sha256=hashlib.sha256(
+    return dict(**block, result_sha256=hashlib.sha256(
         json.dumps(data["data"], sort_keys=True).encode()).hexdigest())
 
 
@@ -382,6 +390,44 @@ def pg_settings(root):
     return json.loads(sql(root, """
         select json_object_agg(name,setting) from pg_settings
         where name in ('shared_buffers','work_mem','effective_io_concurrency')"""))
+
+
+def apply(root, trial):
+    # Recreate settings from rules, never execute a user-edited env file.
+    receipt = json.loads((trial / "receipt.json").read_text())
+    profile = json.loads((trial / "profile.json").read_text())
+    env = decide(profile)["env"]
+    if (receipt.get("deployment") != CID or not receipt.get("accepted")
+            or not gate(receipt["runs"]) or digest(root / "graph-node") != RELEASE
+            or [d["subgraph"] for d in profile["deployments"]] != [CID]
+            or (trial / "verified.env").read_text() != env_text(env)):
+        raise RuntimeError("require a verified matching Gravatar trial and release")
+    c = config(root)
+    if "tune_env" in c or (root / ".tune-scratch").exists():
+        raise RuntimeError("expected an untuned quickstart")
+    before = snapshot(root)
+    if not (root / "graph-node.stock").exists():
+        quick(root, "prepare-rollback")
+    if digest(root / "graph-node.stock") != STOCK:
+        raise RuntimeError("stock digest mismatch")
+    c["tune_env"] = {k: str(v) for k, v in env.items()}
+    write(root / ".quickstart/config.json", c)
+    try:
+        quick(root, "tune-restart")
+        after = snapshot(root, before)
+        if before != after or not after["poi"]:
+            raise RuntimeError("apply verification failed")
+    except Exception:
+        c = config(root)
+        c.pop("tune_env", None)
+        write(root / ".quickstart/config.json", c)
+        quick(root, "tune-restart")
+        raise
+    return dict(before=before, after=after)
+
+
+def env_text(env):
+    return "".join(f"{k}={v}\n" for k, v in env.items())
 
 
 def rollback(root):
@@ -394,7 +440,7 @@ def rollback(root):
     start = time.monotonic()
     quick(root, "rollback")
     seconds = time.monotonic() - start
-    after = snapshot(root)
+    after = snapshot(root, None if timed else before)
     restored = pg_settings(root)
     if original and original != restored:
         raise RuntimeError("Postgres rollback verification failed")
@@ -439,11 +485,9 @@ def replay(root, binary, stock, url, plan, target, fixture):
     shutil.copy(binary, root / "graph-node")
     shutil.copy(stock, root / "graph-node.stock")
     if env:
-        (root / "graph-node").rename(root / "release")
-        wrapper = root / "graph-node"
-        wrapper.write_text("#!/bin/sh\n" + "".join(f"export {k}={v}\n" for k, v in env.items())
-                           + 'exec ./release "$@"\n')
-        wrapper.chmod(0o700)
+        c = config(root)
+        c["tune_env"] = {k: str(v) for k, v in env.items()}
+        write(state / "config.json", c)
     quick(root, "postgres")
     if plan:
         tune_pg(root, plan["postgres"])
@@ -531,7 +575,8 @@ def bench(args):
     plan = None
     try:
         for name in ("baseline", "stock", "tuned"):
-            print(name, flush=True)
+            if not args.json:
+                print(name, flush=True)
             root = out / name
             try:
                 receipt["runs"][name] = replay(root, stock if name == "stock" else binary,
@@ -565,14 +610,70 @@ def bench(args):
         raise RuntimeError("RPC rate limited")
     if not receipt["accepted"]:
         raise RuntimeError("proof mismatch")
-    (out / "verified.env").write_text("".join(f"{k}={v}\n" for k, v in plan["env"].items()))
+    (out / "verified.env").write_text(env_text(plan["env"]))
+
+    return receipt
+
+
+def human(args):
+    return sys.stdout.isatty() and not args.json and not os.getenv("CI") and not os.getenv("CODEX_THREAD_ID")
+
+
+def render(action, result):
+    def paint(text, style):
+        if "NO_COLOR" in os.environ or not sys.stdout.isatty():
+            return str(text)
+        return f"\033[{style}m{text}\033[0m"
+
+    def grey(text):
+        return paint(text, "38;2;136;136;153")
+
+    def accent(text):
+        return paint(text, "1;38;2;244;42;74")
+
+    def white(text):
+        return paint(text, "1;38;2;255;255;255")
+
+    target = result.get("deployment", "local")
+    print(grey(f"BLOODRUST // {action.upper()} // {target}"))
+    if action == "bench":
+        best = max(run["blocks_s"] for run in result["runs"].values())
+        for name, run in result["runs"].items():
+            speed = run["blocks_s"]
+            stat = accent if speed == best else white
+            print(stat(f"{speed:9.2f} BLOCKS/S") + grey(f" // {name.upper()}"))
+            print(accent("█" * round(30 * speed / best)))
+            print(grey(f"{run['seconds']:.3f} s // {run['peak_kib']} KiB peak // {run['wal_bytes']} WAL bytes"))
+        print(white(result["runs"]["stock"]["poi"]))
+    elif action == "decide":
+        for section in ("env", "postgres"):
+            print(accent(section.upper()))
+            for key, value in result[section].items():
+                print(grey(key + " = ") + white(value))
+        for reason in result["reasons"]:
+            print(reason)
+    elif action == "scan":
+        host = result["host"]
+        print(accent(f"{host['threads']} THREADS // {host['memory_mb']} MiB"))
+        print(white(host["model"]))
+        for key in ("postgres", "rpc", "deployments"):
+            print(accent(key.upper()))
+            print(json.dumps(result[key], indent=2))
+    else:
+        print(white(result["after"]["poi"]))
+        print(grey("STOCK // POSTGRES RESTORED" if action == "rollback" else "QUICKSTART // ENV APPLIED"))
+    badge = "MATCH" if action in ("bench", "rollback") else "DONE"
+    print(paint(f"[ {badge} ]", "1;48;2;244;42;74;38;2;255;255;255"))
 
 
 def main():
     parser = argparse.ArgumentParser(prog="tune.sh", description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("scan", "decide", "bench", "rollback"):
+    for name in ("scan", "decide", "bench", "apply", "rollback"):
         sub = commands.add_parser(name)
+        sub.add_argument("--json", action="store_true", help="emit only JSON")
+        if name == "apply":
+            sub.add_argument("trial", type=Path)
         if name == "scan":
             sub.add_argument("--external", action="store_true", help="use libpq PG variables and TUNE_METRICS_URL")
             sub.add_argument("--binary", type=Path)
@@ -594,11 +695,19 @@ def main():
                                  "-p", "MemoryMax=8G", "ionice", "-c", "3",
                                  sys.executable, *sys.argv])
     if args.action == "bench":
-        bench(args)
+        result = bench(args)
+    elif args.action == "apply":
+        result = apply(Path.cwd(), args.trial)
     elif args.action == "decide":
-        print(json.dumps(decide(json.loads(args.profile.read_text()), args.adviser), indent=2))
+        result = decide(json.loads(args.profile.read_text()), args.adviser)
+    elif args.action == "scan":
+        result = scan(None if args.external else Path.cwd(), args.vm, os.getenv("TUNE_RPC_URL"), args.binary)
     else:
-        print(json.dumps(scan(None if args.external else Path.cwd(), args.vm, os.getenv("TUNE_RPC_URL"), args.binary) if args.action == "scan" else rollback(Path.cwd()), indent=2))
+        result = rollback(Path.cwd())
+    if human(args):
+        render(args.action, result)
+    elif args.action != "bench" or args.json:
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

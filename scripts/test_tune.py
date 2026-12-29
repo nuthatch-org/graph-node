@@ -112,3 +112,56 @@ class TuneTests(unittest.TestCase):
         settings.return_value = {"work_mem": "5120"}
         with self.assertRaises(RuntimeError):
             rollback(root)
+
+    @patch("tune.sys.stdout.isatty", return_value=True)
+    @patch.dict("tune.os.environ", {"NO_COLOR": ""}, clear=True)
+    @patch("builtins.print")
+    def test_terminal(self, output, tty):
+        from tune import render, human
+        from argparse import Namespace
+        self.assertFalse(human(Namespace(json=True)))
+        render("decide", decide(self.profile))
+        self.assertIn("BLOODRUST // DECIDE", output.call_args_list[0].args[0])
+        self.assertNotIn("\033", str(output.call_args_list))
+        self.assertEqual(output.call_args.args[0], "[ DONE ]")
+
+    @patch("tune.request", return_value=b'deployment_host_fn_execution_time_count{deployment="demo",host_fn_name="ethereum_call"} 2\ndeployment_host_fn_execution_time_count{deployment="demo",host_fn_name="store_get"} 6')
+    @patch("tune.time.sleep")
+    @patch("tune.host", return_value={})
+    @patch("tune.sql", side_effect=['{}', '[{"name":"sgd1","subgraph":"demo","raw_yaml":"dataSources: [{kind: file/ipfs}]"}]', '{}', '{}'])
+    @patch.dict("tune.os.environ", TUNE_METRICS_URL="http://localhost/metrics")
+    def test_external(self, sql, host, sleep, request):
+        from tune import scan
+        row = scan(None)["deployments"][0]
+        self.assertEqual(row["ipfs_sources"], 1)
+        self.assertEqual(row["eth_call_share"], .25)
+        self.assertIn("estimated", row["share_source"])
+
+    def test_base_manifest_is_not_audited_cid(self):
+        from tune import base_fixture, unixfs_cid, Path
+        import tempfile
+        self.assertEqual(unixfs_cid(b"hello world\n"), "QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o")
+        data = b"features:\n  - grafting\ngraft:\n  block: 26990278\nspecVersion: 0.0.4\n"
+        with tempfile.TemporaryDirectory() as tmp, patch("tune.BASE", unixfs_cid(data)):
+            path = Path(tmp) / unixfs_cid(data)
+            path.write_bytes(data)
+            cid, fixture = base_fixture(Path(tmp))
+            self.assertNotEqual(cid, path.name)
+            self.assertIn(path.name, fixture["files"])
+            path.write_bytes(b"corrupt")
+            with self.assertRaises(RuntimeError):
+                base_fixture(Path(tmp))
+
+
+    @patch("tune.digest")
+    @patch("tune.quick")
+    def test_reject_unverified_apply(self, quick, digest):
+        from tune import apply, write, Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root / "receipt.json", {"accepted": False})
+            write(root / "profile.json", self.profile)
+            with self.assertRaises(RuntimeError):
+                apply(root, root)
+            quick.assert_not_called()

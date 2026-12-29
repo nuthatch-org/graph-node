@@ -26,6 +26,9 @@ QUERY = "{ gravatars(first: 10, orderBy: id, orderDirection: asc) { id owner dis
 END = 6179190
 
 # Only tune scratch clusters carry an alternate replay window.
+if (root / ".tune-scratch").exists():
+    PG = 56441
+    HTTP, ADMIN, INDEX, METRICS, MANAGER, IPFS = 46400, 46420, 46430, 46440, 46450, 46470
 window = state / "tune-window.json"
 if window.exists():
     replay = json.loads(window.read_text())
@@ -248,6 +251,7 @@ def launch(c, binary):
         "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": "1000",
         "ETHEREUM_POLLING_INTERVAL": "5000",
     })
+    env.update(c.get("tune_env", {}))
     spawn(c, "node", [root / binary, "--ipfs", f"http://127.0.0.1:{IPFS}",
                       "--http-port", str(HTTP), "--admin-port", str(ADMIN),
                       "--index-node-port", str(INDEX), "--metrics-port", str(METRICS),
@@ -336,12 +340,19 @@ def prepare_rollback():
     layer.unlink()
     run([root / "graph-node.stock", "--version"])
 
+def tune_restart():
+    c = config()
+    stop_process(c, "node")
+    launch(c, "graph-node")
+    query_step()
+
 def rollback():
     c = config()
     stock = root / "graph-node.stock"
     if not stock.exists() or digest(stock) != STOCK_SHA:
         fail("prepare rollback first to download and verify stock graph-node")
     stop_process(c, "node")
+    c.pop("tune_env", None)
     # Remove only the overrides installed by tune, preserving the original cluster.
     if c.get("tune_pg"):
         (state / "pg/tune.conf").write_text("")
@@ -387,7 +398,7 @@ def export_docker():
 
 steps = [("download", download_step), ("postgres", postgres_step), ("node", node_step),
          ("deploy", deploy_step), ("query", query_step)]
-actions = dict(steps)
+actions = dict(steps, **{"tune-restart": tune_restart})
 actions.update({"prepare-rollback": prepare_rollback, "rollback": rollback, "stop": stop_all, "export-docker": export_docker})
 os.umask(0o077)
 if action == "start":

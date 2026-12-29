@@ -1,86 +1,125 @@
 # Tune a self-hosted Bloodrust node
 
-Run on Linux with Python 3.10+, PyYAML, lsblk and the [quickstart](quickstart-self-host.md)
-prerequisites. Put PostgreSQL server and client tools on PATH. Use a disposable
-working directory. The scanner expects the running quickstart and its single
-local primary store on 127.0.0.1 port 55441. Stop that demo before benchmarking.
-The benchmark needs all quickstart ports free.
+Use Linux, Python 3.10+, PyYAML, lsblk, ionice and the
+[quickstart prerequisites](quickstart-self-host.md). Put PostgreSQL server
+and client tools on PATH. Use a private working directory.
 
 ```bash
 repo=/path/to/graph-node
+tune="$repo/scripts/tune.sh"
 bash "$repo/scripts/quickstart.sh" start
-"$repo/scripts/tune.sh" scan > profile.json
-"$repo/scripts/tune.sh" decide profile.json > plan.json
+"$tune" scan > profile.json
+"$tune" decide profile.json > plan.json
 bash "$repo/scripts/quickstart.sh" prepare-rollback
-bash "$repo/scripts/quickstart.sh" stop
-"$repo/scripts/tune.sh" bench --binary ./graph-node --stock ./graph-node.stock --output trial
-"$repo/scripts/tune.sh" bench --binary ./graph-node --stock ./graph-node.stock --output vm --vm
+"$tune" bench --binary ./graph-node --stock ./graph-node.stock --output trial
+"$tune" bench --binary ./graph-node --stock ./graph-node.stock --output vm --vm
 ```
 
-## Read the plan
+Terminals show a summary. Use `--json` after any action for JSON only.
+Redirected scan, decide and rollback retain JSON. Redirected bench prints
+stage names unless asked for JSON. NO_COLOR disables terminal styling.
 
-The scanner uses read-only SQL with a statement timeout. It reads stored YAML,
-counts handlers in sources and templates, and samples schema row mutations from
-PostgreSQL statistics. Writes include internal rows and statistics can lag.
-Missing manifests and unavailable metrics are marked. The host histogram share
-is eth_call samples divided by eth_call plus other host function samples.
-For the isolated Gravatar benchmark the proxy instead counts eth_call as a
-fraction of all RPC requests, including ingestion. Two eth_chainId probes
-estimate latency. HTTP 429 ends probing immediately. This cannot establish
-a provider quota.
+## Scan an existing node
 
-The plan explains each setting. PostgreSQL values are suggestions only.
-Review memory across concurrent operations and other services. A binary
-string match is only a capability hint. Native handlers stay off even with
-a match, because this release has no verified native mapping. The shipped
-Wasm fast paths remain active. No indexer code or reorg settings change.
+Use `"$tune" scan --external --binary /path/to/graph-node > profile.json`.
+Supply the store through standard libpq variables (PGHOST, PGPORT, PGUSER,
+PGDATABASE and your existing authentication configuration). Set
+TUNE_METRICS_URL to the node's Prometheus metrics URL and TUNE_RPC_URL to the
+chain endpoint in the environment. Both are optional. Omit the binary to
+disable native recommendations. The scanner uses read-only SQL with a five
+second statement timeout against one primary store. It emits no connection
+strings, raw manifests or response bodies.
 
-For an optional local language model pass `--adviser /absolute/path/to/adapter`
-to decide or bench. Only an unavailable RPC triggers this executable. It reads
-a JSON task, thread count and memory budget from stdin and returns JSON such
-as `{"polling_ms":15000}`. Only 10000 and 15000 are accepted. Use a trusted,
-offline adapter. It runs with your account's permissions. No model or remote
-inference service is bundled. Bench recomputes its plan from its own scan,
-so editing plan.json cannot inject settings.
+The profile counts handler declarations, static IPFS links and file sources
+including templates. Dynamic mapping requests may be invisible. Schema write
+rates include internal rows and PostgreSQL statistics can lag. Host function
+counts estimate the ethereum_call fraction. Without that label the scanner
+uses separate call and host histograms if available. Missing counts remain
+unknown. The isolated benchmark instead counts RPC requests including
+ingestion. Two spaced eth_chainId probes sample latency and numeric rate
+headers. A 429 or zero remaining budget ends probing. No headers means
+unknown quota.
 
-## Read the receipt
+## Decisions and optional advice
 
-Bench checks the quickstart release and stock SHA256 digests, then creates
-three new databases in sequence. A loopback proxy pins the public Tenderly
-mainnet head to 6179190. The bundled Gravatar deployment starts at 6175295.
-Time covers deploy through the first successful quickstart query at the end
-block. Throughput divides the inclusive range by that duration. Peak KiB is
-the node process lifetime high-water RSS. WAL bytes are the change in the
-scratch cluster's insertion position, including metadata. They approximate
-write volume. Network variation and polling affect these single observations.
-Every timing includes host load. Bench checks the exclusive marker and load
-at timing boundaries and refuses a busy host.
+Review the explanations alongside each plan, especially memory across
+concurrent operations. The native selector requires both the feature and
+audited deployment strings in the executable and only the exact deployment
+from [PR 12](https://github.com/nuthatch-org/graph-node/pull/12) in the store.
+This static check is a capability hint. Never apply a plan to an unverified
+binary. Bench pins both executables by digest.
 
-The output directory must be new. Keep it private because it contains
-disposable databases, credentials and logs. Share only profile.json, plan.json
-and receipt.json. Only matching nonempty stock, baseline and candidate proofs
-at the same block hash yield verified.env. A match says nothing about other
-deployments or speed. The operator's baseline is untouched.
+Advice is off by default. For a running local Ollama instance set
+TUNE_ADVISER=ollama and TUNE_MODEL to an already installed model. Alternatively
+set TUNE_ADVISER to a trusted offline executable or pass `--adviser /path/to/adapter`.
+Only an unavailable or inconclusive RPC response triggers advice. The input
+contains a task, thread count and RAM budget. An adapter reads stdin and emits
+only `{"polling_ms":15000}` or `{"polling_ms":10000}`. Errors or extra fields
+retain the conservative default. Explicit throttling always follows rules.
+No remote model credentials are required.
 
-Bench runs `scripts/tune.sh rollback` automatically from its running tuned
-scratch directory. It uses the preverified stock binary or invokes quickstart
-prepare-rollback if missing. Quickstart rollback replaces the scratch launcher,
-dropping all its overrides, then restarts and queries the same database.
-Tune checks the block, proof, entity count and sorted Gravatar query digest.
-It never edits the original configuration. All trial services stop on exit.
-The rollback command requires a running tune scratch directory and its proxy.
+## Replay and proof gate
 
-The VM option restricts CPU affinity to four logical CPUs and virtual address
-space to 8 GiB per process. It also caps the plan at 8 GiB and uses conservative
-disk concurrency. Physical I/O still uses the host disk. This profile does
-not simulate SATA latency or enforce aggregate memory. The benchmark currently
-supports Gravatar only. Base requires a separate deployment and RPC fixture.
+Each trial uses new loopback clusters on port 56441 and node ports 46400,
+46420, 46430, 46440, 46450 and 46470. Keep the output directory private.
+Share only profile.json, plan.json and receipt.json. Scratch databases,
+local credentials and logs remain there after shutdown. The proxy pins the
+head. Baseline and stock use unmodified PostgreSQL settings. Only the tuned
+scratch cluster restarts with the plan. Receipts report effective shared
+buffers in 8 KiB pages, work memory in KiB, I/O concurrency, node peak RSS,
+elapsed time, WAL insert bytes, load and both exclusive markers. WAL volume
+is a write proxy. The caller must own every present marker via an exact
+BENCH_EXCLUSIVE_TOKEN match. Tune never removes another job's marker.
+
+Gravatar uses mainnet blocks 6175295 through 6179190. For the Base field
+window, supply TUNE_RPC_URL for a Base archive endpoint and a directory
+with the original manifest and linked files named by CIDv0.
+
+```bash
+"$tune" bench --binary ./graph-node --stock ./graph-node.stock \
+  --base-fixture /path/to/ipfs --output base
+```
+
+The original Qmbsc6XQWbiv4DfLVfaNciScqYLyDWUYjWzrFBbzzmRsMB grafts at
+26990278, after the 25350988 through 25352987 field window. Following the
+field race, tune checks single-chunk UnixFS CIDs and removes the later graft
+and grafting feature from a copy. That creates
+QmYwDhdMP3XXMzkR1igihFJFqhNoeyNBG6eqTo7w5WEadh, which is outside the native
+allowlist. All three end hashes and nonempty proofs must match. Base also
+requires 0xfa2aa85b59c8fecdd6b4873512ab44582b069b7093f23b987a9869c4b58c99a0.
+Only a successful trial and rollback produce verified.env. Proof parity
+does not establish a speedup or cover a different workload.
+
+The VM option runs in a user systemd scope with CPUQuota=400% and
+MemoryMax=8G. It checks aggregate cgroup v2 limits and fails if missing.
+The scope inherits idle I/O priority via ionice. This host delegates no I/O
+controller, so there is no SATA bandwidth or latency guarantee. Physical
+transport remains visible in the profile.
+
+## Apply and undo
+
+From a running normal Gravatar quickstart, after reviewing the trial, use
+`"$tune" apply trial` to restart with the verified graph-node settings.
+Apply reconstructs the deterministic plan and requires a matching verified.env.
+It leaves the operator's PostgreSQL configuration alone. Keep the quickstart
+and stock binary in place. To revert in one command, run
+
+```bash
+"$tune" rollback
+```
+
+Tune prepares stock if missing and calls quickstart rollback, clears the tune
+environment and verifies the stock digest, pinned proof and sorted Gravatar
+query. A normal installation uses its own RPC and needs no benchmark proxy.
+Bench also performs this check, restoring and checking its scratch PostgreSQL
+settings. Base checks head, entity count and proof. External scan never edits
+service files or manages external processes.
 
 Run `python3 -m unittest discover -s scripts -p test_tune.py` from the checkout.
 
-## Gravatar measurements
+## Earlier Gravatar measurements (before scratch PostgreSQL tuning)
 
-Measured on 2026-12-29 with PostgreSQL 17.12 and v0.45.0-bloodrust.2.
+These historical runs used affinity and a per-process limit for the constrained profile. Measured on 2026-12-29 with PostgreSQL 17.12 and v0.45.0-bloodrust.2.
 Each receipt includes wall time, peak RSS, WAL bytes, load averages and rollback
 snapshots. The exclusive marker was absent. All six proofs matched at 6179190.
 
