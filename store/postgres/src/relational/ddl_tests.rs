@@ -396,8 +396,8 @@ create type sgd0815."size"
     create table "sgd0815"."thing" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "big_thing"          text compression lz4 not null
+        "id"                 text not null,
+        "big_thing"          text not null
     );
 
     alter table "sgd0815"."thing"
@@ -410,13 +410,13 @@ create index attr_0_1_thing_big_thing on "sgd0815"."thing" using gist ("big_thin
     create table "sgd0815"."scalar" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
+        "id"                 text not null,
         "bool"               boolean,
         "int"                int4,
-        "big_decimal"        numeric compression lz4,
-        "string"             text compression lz4,
-        "bytes"              bytea compression lz4,
-        "big_int"            numeric compression lz4,
+        "big_decimal"        numeric,
+        "string"             text,
+        "bytes"              bytea,
+        "big_int"            numeric,
         "color"              "sgd0815"."color"
     );
 
@@ -430,7 +430,7 @@ create index attr_1_0_scalar_id on "sgd0815"."scalar" using btree ("id");
         vid                  bigint primary key,
         block_range          int4range not null,
         causality_region     int not null,
-        "id"                 text compression lz4 not null
+        "id"                 text not null
     );
 
     alter table "sgd0815"."file_thing"
@@ -485,10 +485,10 @@ const MUSIC_DDL: &str = r#"
     create table "sgd0815"."musician" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "name"               text compression lz4 not null,
-        "main_band"          text compression lz4,
-        "bands"              text[] compression lz4 not null
+        "id"                 text not null,
+        "name"               text not null,
+        "main_band"          text,
+        "bands"              text[] not null
     );
 
     alter table "sgd0815"."musician"
@@ -501,9 +501,9 @@ create index attr_0_2_musician_main_band on "sgd0815"."musician" using gist ("ma
     create table "sgd0815"."band" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "name"               text compression lz4 not null,
-        "original_songs"     text[] compression lz4 not null
+        "id"                 text not null,
+        "name"               text not null,
+        "original_songs"     text[] not null
     );
 
     alter table "sgd0815"."band"
@@ -515,9 +515,9 @@ create index attr_1_0_band_id on "sgd0815"."band" using btree ("id");
     create table "sgd0815"."song" (
         vid                  bigint primary key,
         block$                int not null,
-"id"                 text compression lz4 not null,
-        "title"              text compression lz4 not null,
-        "written_by"         text compression lz4 not null,
+"id"                 text not null,
+        "title"              text not null,
+        "written_by"         text not null,
         unique(id)
     );
 create index song_block on "sgd0815"."song" using btree (block$);
@@ -525,7 +525,7 @@ create index song_block on "sgd0815"."song" using btree (block$);
     create table "sgd0815"."song_stat" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
+        "id"                 text not null,
         "played"             int4 not null
     );
 
@@ -561,8 +561,8 @@ const FOREST_DDL: &str = r#"
     create table "sgd0815"."animal" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "forest"             text compression lz4
+        "id"                 text not null,
+        "forest"             text
     );
 
     alter table "sgd0815"."animal"
@@ -575,7 +575,7 @@ create index attr_0_1_animal_forest on "sgd0815"."animal" using gist ("forest", 
     create table "sgd0815"."forest" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null
+        "id"                 text not null
     );
 
     alter table "sgd0815"."forest"
@@ -587,9 +587,9 @@ create index attr_1_0_forest_id on "sgd0815"."forest" using btree ("id");
     create table "sgd0815"."habitat" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "most_common"        text compression lz4 not null,
-        "dwellers"           text[] compression lz4 not null
+        "id"                 text not null,
+        "most_common"        text not null,
+        "dwellers"           text[] not null
     );
 
     alter table "sgd0815"."habitat"
@@ -634,11 +634,11 @@ const FULLTEXT_DDL: &str = r#"
     create table "sgd0815"."animal" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "name"               text compression lz4 not null,
-        "species"            text compression lz4 not null,
-        "forest"             text compression lz4,
-        "search"             tsvector compression lz4
+        "id"                 text not null,
+        "name"               text not null,
+        "species"            text not null,
+        "forest"             text,
+        "search"             tsvector
     );
 
     alter table "sgd0815"."animal"
@@ -652,7 +652,7 @@ create index attr_0_4_animal_search on "sgd0815"."animal" using gin ("search");
     create table "sgd0815"."forest" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null
+        "id"                 text not null
     );
 
     alter table "sgd0815"."forest"
@@ -664,9 +664,9 @@ create index attr_1_0_forest_id on "sgd0815"."forest" using btree ("id");
     create table "sgd0815"."habitat" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
-        "most_common"        text compression lz4 not null,
-        "dwellers"           text[] compression lz4 not null
+        "id"                 text not null,
+        "most_common"        text not null,
+        "dwellers"           text[] not null
     );
 
     alter table "sgd0815"."habitat"
@@ -694,7 +694,7 @@ const FORWARD_ENUM_SQL: &str = r#"create type sgd0815."orientation"
     create table "sgd0815"."thing" (
         vid                  bigint primary key,
         block_range          int4range not null,
-        "id"                 text compression lz4 not null,
+        "id"                 text not null,
         "orientation"        "sgd0815"."orientation" not null
     );
 
@@ -726,7 +726,7 @@ const TS_SQL: &str = r#"
         block$                int not null,
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
-        "amount"             numeric compression lz4 not null,
+        "amount"             numeric not null,
         unique(id)
     );
 create index data_block on "sgd0815"."data" using btree (block$);
@@ -736,8 +736,8 @@ create index data_block on "sgd0815"."data" using btree (block$);
         block$                int not null,
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
-        "volume"             numeric compression lz4 not null,
-        "max_price"          numeric compression lz4 not null,
+        "volume"             numeric not null,
+        "max_price"          numeric not null,
         unique(id)
     );
 create index stats_hour_block on "sgd0815"."stats_hour" using btree (block$);
@@ -747,8 +747,8 @@ create index stats_hour_block on "sgd0815"."stats_hour" using btree (block$);
         block$                int not null,
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
-        "volume"             numeric compression lz4 not null,
-        "max_price"          numeric compression lz4 not null,
+        "volume"             numeric not null,
+        "max_price"          numeric not null,
         unique(id)
     );
 create index stats_day_block on "sgd0815"."stats_day" using btree (block$);
@@ -801,7 +801,7 @@ const LIFETIME_SQL: &str = r#"
         "timestamp"          timestamptz not null,
         "group_1"            int4 not null,
         "group_2"            int4 not null,
-        "amount"             numeric compression lz4 not null,
+        "amount"             numeric not null,
         unique(id)
     );
 create index data_block on "sgd0815"."data" using btree (block$);
@@ -811,7 +811,7 @@ create index data_block on "sgd0815"."data" using btree (block$);
         block$                int not null,
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_1_hour_block on "sgd0815"."stats_1_hour" using btree (block$);
@@ -821,7 +821,7 @@ create index stats_1_hour_block on "sgd0815"."stats_1_hour" using btree (block$)
         block$                int not null,
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_1_day_block on "sgd0815"."stats_1_day" using btree (block$);
@@ -832,7 +832,7 @@ create index stats_1_day_block on "sgd0815"."stats_1_day" using btree (block$);
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
         "group_1"            int4 not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_2_hour_block on "sgd0815"."stats_2_hour" using btree (block$);
@@ -844,7 +844,7 @@ create index stats_2_hour_dims on "sgd0815"."stats_2_hour" using btree ("group_1
 "id"                 int8 not null,
         "timestamp"          timestamptz not null,
         "group_1"            int4 not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_2_day_block on "sgd0815"."stats_2_day" using btree (block$);
@@ -857,7 +857,7 @@ create index stats_2_day_dims on "sgd0815"."stats_2_day" using btree ("group_1",
         "timestamp"          timestamptz not null,
         "group_2"            int4 not null,
         "group_1"            int4 not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_3_hour_block on "sgd0815"."stats_3_hour" using btree (block$);
@@ -870,7 +870,7 @@ create index stats_3_hour_dims on "sgd0815"."stats_3_hour" using btree ("group_2
         "timestamp"          timestamptz not null,
         "group_2"            int4 not null,
         "group_1"            int4 not null,
-        "volume"             numeric compression lz4 not null,
+        "volume"             numeric not null,
         unique(id)
     );
 create index stats_3_day_block on "sgd0815"."stats_3_day" using btree (block$);
@@ -888,3 +888,17 @@ type Data @entity(immutable: true) {
     block: Block!
 }
 "#;
+
+#[test]
+fn lz4_toast_is_opt_in() {
+    let layout = test_layout(THING_GQL);
+    let column = &layout.table("thing").unwrap().columns[0];
+
+    let ddl = |lz4| {
+        let mut out = String::new();
+        column.as_ddl(&mut out, lz4).unwrap();
+        out
+    };
+    assert!(!ddl(false).contains("compression"));
+    assert!(ddl(true).contains("text compression lz4 not null"));
+}
