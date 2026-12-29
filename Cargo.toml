@@ -131,4 +131,4 @@ type_complexity = "allow"
 [profile.release]
 opt-level = 3
 lto = "thin"
-strip = "debuginfo"
+strip = "symbols"
