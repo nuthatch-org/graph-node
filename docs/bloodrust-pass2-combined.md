@@ -1,8 +1,9 @@
 # Pass 2 combined indexing benchmark
 
-**Measured source revisions.** Candidate `24da678cb` merges Stream 2 (`ce140c998`) into Streams 3 and 4 (`ff58924a8`) and disables timing by default. Pass 1 is `f7a5f122e`. Stock is `b87b4c0c3`.
-
-**Measured artifact.** The candidate is 103,898,488 bytes. GNU readelf reports `x86-64-baseline`. SHA256 is `89798b3c7613d018f1166bc0ca23922221781d013bd1368113bfd1690c76d8ca`.
+**Measured source revisions.** The final source `e0e22fac8` keeps Streams 3 and 4
+from `ff58924a8` and disables stage timing by default (`24da678cb`).
+Stream 2 was integrated and then removed. Pass 1 is `f7a5f122e`.
+Stock is `b87b4c0c3`.
 
 ## Oracle method
 
@@ -10,7 +11,118 @@
 
 **Inferred limitation.** The [mapping](../scripts/poi_oracle/mapping.ts) saves accounts, stats and transfers without explicit removals. The oracle checks end-to-end equivalence on this workload. It cannot establish a speedup for deletion-heavy subgraphs.
 
-## Measured comparisons
+## Final binary results
+
+**Measured.** The final release binary was built from `e0e22fac8`.
+It is 103,856,280 bytes and requires `x86-64-baseline`.
+SHA256: `7a4652b08c084cecf9d4c6cc46dc620d0e9681dc3539b0a3b331e47f7a0a13fe`.
+Relative to `ff58924a8`, only this document and the default of
+`GRAPH_STAGE_TIMING_BLOCKS` changed.
+
+**Measured.** Both series used the default 5,000 blocks and 100,000 Transfer
+logs, with `RUNS=3`, on an Intel Core i9-13980HX with 32 logical CPUs,
+PostgreSQL 17 and offline IPFS. Each result cell shows the median, followed
+by minimum to maximum and the spread (maximum minus minimum). The first
+series overlapped with another benchmark job. The second series started on a
+quieter host, but load rose during it. Neither series was fully quiet, so
+these are final correctness results and shared-host performance measurements.
+
+### Stock versus final `e0e22fac8`, second series
+
+**Measured.** Load average (1, 5, 15 minutes): 1.77, 3.58, 4.51 at start,
+2.69, 3.65, 4.40 at end. PoI parity: 7/7. Subgraph head MD5:
+`813517d51c554ec8ef6dd7b5bd3403a5`.
+
+| Build | Wall samples (s) | Wall (s) | CPU (s) | Peak RSS (KiB) | Stalls | Binary bytes |
+|---|---|---|---|---|---:|---:|
+| Stock `b87b4c0c3` | 29.10, 29.54, 36.43 | 29.54 (29.10 to 36.43; 7.33) | 34.54 (34.33 to 42.09; 7.76) | 124,020 (122,860 to 124,736; 1,876) | 0 | 99,234,848 |
+| Final `e0e22fac8` | 20.14, 19.83, 20.69 | 20.14 (19.83 to 20.69; 0.86) | 22.97 (22.33 to 23.20; 0.87) | 132,524 (131,060 to 139,208; 8,148) | 0 | 103,856,280 |
+
+**Measured change in medians:** wall time -31.82%, CPU time -33.50%, peak RSS +6.86%.
+
+### Pass 1 versus final `e0e22fac8`, second series
+
+**Measured.** Load average (1, 5, 15 minutes): 2.69, 3.65, 4.40 at start,
+4.25, 4.14, 4.45 at end. PoI parity: 7/7. Subgraph head MD5:
+`c60d38f80d00e9db4d12e5e8259ab3a1`.
+
+| Build | Wall samples (s) | Wall (s) | CPU (s) | Peak RSS (KiB) | Stalls | Binary bytes |
+|---|---|---|---|---|---:|---:|
+| Pass 1 `f7a5f122e` | 22.11, 29.54, 30.30 | 29.54 (22.11 to 30.30; 8.19) | 33.36 (24.93 to 34.12; 9.19) | 135,608 (135,524 to 136,496; 972) | 0 | 103,999,696 |
+| Final `e0e22fac8` | 29.13, 31.07, 20.04 | 29.13 (20.04 to 31.07; 11.03) | 32.75 (22.73 to 35.08; 12.35) | 136,300 (133,352 to 137,672; 4,320) | 0 | 103,856,280 |
+
+**Measured change in medians:** wall time -1.39%, CPU time -1.83%, peak RSS +0.51%.
+
+**Measured load log.** Samples every 10 seconds during the second series
+showed a one-minute load average between 1.77 and 5.59.
+
+### Stock versus final `e0e22fac8`, first series
+
+**Measured.** Load average (1, 5, 15 minutes): 3.63, 3.48, 4.70 at start,
+5.10, 5.07, 5.13 at end. PoI parity: 7/7. Subgraph head MD5:
+`6b9d3e5639fc9bd6fbfae7c5c8d302bc`.
+
+| Build | Wall samples (s) | Wall (s) | CPU (s) | Peak RSS (KiB) | Stalls | Binary bytes |
+|---|---|---|---|---|---:|---:|
+| Stock `b87b4c0c3` | 40.06, 35.77, 35.00 | 35.77 (35.00 to 40.06; 5.06) | 42.20 (41.16 to 45.99; 4.83) | 124,732 (121,820 to 126,156; 4,336) | 0 | 99,234,848 |
+| Final `e0e22fac8` | 28.46, 26.51, 28.74 | 28.46 (26.51 to 28.74; 2.23) | 31.76 (29.66 to 31.78; 2.12) | 135,724 (133,788 to 135,924; 2,136) | 0 | 103,856,280 |
+
+**Measured change in medians:** wall time -20.44%, CPU time -24.74%, peak RSS +8.81%.
+
+### Pass 1 versus final `e0e22fac8`, first series
+
+**Measured.** Load average (1, 5, 15 minutes): 5.10, 5.07, 5.13 at start,
+4.97, 5.06, 5.11 at end. PoI parity: 7/7. Subgraph head MD5:
+`e8c9bc1b47287f4d737491ca5e54cf02`.
+
+| Build | Wall samples (s) | Wall (s) | CPU (s) | Peak RSS (KiB) | Stalls | Binary bytes |
+|---|---|---|---|---|---:|---:|
+| Pass 1 `f7a5f122e` | 24.46, 28.59, 26.93 | 26.93 (24.46 to 28.59; 4.13) | 30.24 (26.99 to 32.30; 5.31) | 136,268 (131,288 to 139,120; 7,832) | 0 | 103,999,696 |
+| Final `e0e22fac8` | 25.63, 26.02, 26.29 | 26.02 (25.63 to 26.29; 0.66) | 29.41 (28.99 to 29.57; 0.58) | 134,964 (134,912 to 136,796; 1,884) | 0 | 103,856,280 |
+
+**Measured change in medians:** wall time -3.38%, CPU time -2.74%, peak RSS -0.96%.
+
+**Measured load log.** Samples every 10 seconds during the first series
+showed a one-minute load average between 3.63 and 8.05.
+
+**Measured parity.** All four comparisons passed 7/7 checks, with zero
+subgraph errors and zero ERRO lines. The first five MD5 values matched the
+parity table below. Checks are made within each Anvil chain.
+With `GRAPH_STAGE_TIMING_BLOCKS` unset, none of the final binary's runs
+printed a `Stage timing` line.
+
+**Inferred.** The final build is faster than stock under these conditions.
+The improvement over Pass 1 is smaller and varies with host load; these two
+series do not establish a quiet-host speedup over Pass 1. In the earlier
+quieter run, Streams 3 and 4 (`ff58924a8`) had a median wall time of 19.98 s
+against 21.65 s for Pass 1, with stage timing still enabled by default.
+
+## Dropped Stream 2 batched clamps
+
+**Measured.** Stream 2 batched `Layout::delete` clamps were tried twice and
+dropped both times, although both attempts passed 7/7 PoI checks.
+
+1. The first attempt (`d5a02c7de`) ran five times on a busy host. Median
+   Account clamp statements fell from 3,415 to 14 (99.59%), and median server
+   execution time for those statements fell from 1,560 ms to 702 ms.
+   End-to-end median wall time was 72.89 s for Pass 1 and 72.29 s for the
+   candidate (0.82% lower). Median CPU time rose from 73.14 s to 76.45 s.
+   All five runs of each build exceeded 45 seconds on that host, where the
+   one-minute load average was 63.71 at the start and 20.35 at the end.
+2. The second attempt (`ce140c998`) was integrated into `ff58924a8`.
+   The initial comparison gave median wall times of 19.62 s for the candidate
+   and 20.15 s for Streams 3 and 4. The repeat gave 20.01 s for the candidate
+   and 19.92 s for Streams 3 and 4, 0.09 s slower, so the strict gate removed
+   Stream 2 in `a6f091512`. Samples are in the historical tables below.
+
+**Inferred.** Reducing SQL statements did not produce a consistent
+end-to-end improvement on this local-database fixture.
+
+## Historical Stream 2 integration trials
+
+**Historical candidate.** Candidate `24da678cb` merged Stream 2 (`ce140c998`) into `ff58924a8` and disabled timing by default. Its binary was 103,898,488 bytes, `x86-64-baseline`, SHA256 `89798b3c7613d018f1166bc0ca23922221781d013bd1368113bfd1690c76d8ca`.
+
+
 
 **Decision.** Stream 2 was removed in `a6f091512`. The quiet S34 repeat had only this job running in tpq. Median candidate wall time exceeded S34 by 0.09 s (20.01 vs 19.92). The initial comparison favored the candidate, but host load rose during that baseline. The strict gate required no regression. **Inferred:** the difference is too small to attribute to batching alone. The fallback keeps the opt-in timing correction. It otherwise matches S34 in source.
 
@@ -49,13 +161,13 @@
 
 | Series | Head MD5 | Load averages at start and end (1, 5, 15 minutes) |
 |---|---|---|
-| Archive | `56800986f06cd62753788bce05c0b596` | Unavailable |
+| Archive | `56800986f06cd62753788bce05c0b596` | 1.38, 3.55, 3.63 to 2.71, 3.06, 3.41 |
 | Initial S34 | `d3b8ffbe6c465b3ee8010d8b383cdb60` | 3.87, 13.32, 15.70 to 3.72, 10.05, 14.12 |
 | Initial P1 | `0e62a494175e0da086419265a2ae24a3` | 3.50, 9.90, 14.05 to 7.38, 8.68, 12.76 |
 | Repeat S34 | `166c7fae0feba47ca00557a487599242` | 6.93, 8.54, 12.67 to 2.37, 5.83, 10.98 |
 | Repeat P1 | `6eafc88f7c41dacba937871111fa6c96` | 2.37, 5.83, 10.98 to 17.90, 14.86, 13.27 |
 
-**Measured fallback.** The final executable from `a6f091512` is 103,890,720 bytes. SHA256 is `c25bbd5f6e988510307fd40f5c706adeccbef217b9352bd144c2c92e5319da4f`. The two full three-pair series for this fallback remain unmeasured. The rejected candidate's numbers do not describe the fallback.
+**Measured fallback.** The final executable from `a6f091512` is 103,890,720 bytes. SHA256 is `c25bbd5f6e988510307fd40f5c706adeccbef217b9352bd144c2c92e5319da4f`. The rejected candidate's numbers do not describe the final binary; see the final binary results above.
 
 ## Rejected candidate stage timing smoke test
 
@@ -75,13 +187,13 @@ Dec 29 02:09:17.260 INFO Stage timing, poi: 29.45ms (0.17%), store_write: 2415.1
 cargo build --release --locked -p graph-node --bin graph-node
 ```
 
-**Inferred preflight.** For the measured artifact, compare against the fallback SHA256 above. Independently built executables may differ. Use a trusted build checksum for those. Set the oracle's PG variables, IPFS_URL and NODE_MODULES as described in [the oracle](../scripts/poi_oracle.sh). Have Foundry, solc 0.8.28, graph-cli and graph-ts installed.
+**Inferred preflight.** For the measured artifact, compare against the final binary SHA256 above. Independently built executables may differ. Use a trusted build checksum for those. Set the oracle's PG variables, IPFS_URL and NODE_MODULES as described in [the oracle](../scripts/poi_oracle.sh). Have Foundry, solc 0.8.28, graph-cli and graph-ts installed.
 
 ```bash
 set -eu
 bin=/usr/local/bin/graph-node
 candidate="${CARGO_TARGET_DIR:-$PWD/target}/release/graph-node"
-echo "c25bbd5f6e988510307fd40f5c706adeccbef217b9352bd144c2c92e5319da4f  $candidate" | sha256sum -c -
+echo "7a4652b08c084cecf9d4c6cc46dc620d0e9681dc3539b0a3b331e47f7a0a13fe  $candidate" | sha256sum -c -
 ldd "$candidate"
 OUT=$(mktemp -d)
 mkdir -p "$OUT/contract"
