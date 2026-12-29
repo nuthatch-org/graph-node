@@ -179,28 +179,46 @@ Dec 29 02:09:17.260 INFO Stage timing, poi: 29.45ms (0.17%), store_write: 2415.1
 
 ## Quickstart for pops.one and other indexers
 
-**Inferred deployment procedure.** Allow about five minutes for a staged swap with a prebuilt binary and oracle prerequisites already installed. Build time and production catch-up are excluded. This example assumes a Linux x86_64 systemd service named `graph-node` using a regular executable at `/usr/local/bin/graph-node`. Check the service path first. Keep your existing arguments, database, RPC and IPFS settings. Use a disposable local Postgres and IPFS for the oracle, never the live indexer database.
+**Measured.** Downloading the release, verifying its checksum, starting disposable Postgres and IPFS, and running the full default oracle took about 63 seconds. Required tools such as Foundry and graph-cli were already installed. This excludes building from source and production catch-up. This example assumes a Linux x86_64 systemd service named `graph-node` using a regular executable at `/usr/local/bin/graph-node`. Check the service path first. Keep your existing arguments, database, RPC and IPFS settings. Use a disposable local Postgres and IPFS for the oracle, never the live indexer database.
 
-**Measured build command** from the repository root
+**Measured compatibility.** The released Linux x86_64 binary requires glibc 2.30 or newer. It was built for baseline x86-64 and does not require a separate libpq installation.
 
-```bash
-cargo build --release --locked -p graph-node --bin graph-node
-```
-
-**Inferred preflight.** For the measured artifact, compare against the final binary SHA256 above. Independently built executables may differ. Use a trusted build checksum for those. Set the oracle's PG variables, IPFS_URL and NODE_MODULES as described in [the oracle](../scripts/poi_oracle.sh). Have Foundry, solc 0.8.28, graph-cli and graph-ts installed.
+Start in an empty directory. The clone provides the oracle scripts.
 
 ```bash
 set -eu
+git clone --depth 1 --branch v0.45.0-bloodrust.2 https://github.com/nuthatch-org/graph-node.git
+cd graph-node
 bin=/usr/local/bin/graph-node
-candidate="${CARGO_TARGET_DIR:-$PWD/target}/release/graph-node"
-echo "7a4652b08c084cecf9d4c6cc46dc620d0e9681dc3539b0a3b331e47f7a0a13fe  $candidate" | sha256sum -c -
+asset=graph-node-v0.45.0-bloodrust.2-linux-x86_64
+release=https://github.com/nuthatch-org/graph-node/releases/download/v0.45.0-bloodrust.2
+mkdir -p ../release
+curl -fsSL -o "../release/$asset" "$release/$asset"
+curl -fsSL -o "../release/$asset.sha256" "$release/$asset.sha256"
+candidate=$(cd ../release && pwd)/$asset
+(cd ../release && sha256sum -c "$asset.sha256")
+chmod +x "$candidate"
+"$candidate" --version
 ldd "$candidate"
+```
+
+The published checksum is `ff74de99bc41725fb730f2f33648f93e048569b29e65012c2563058c2ff34389`. Continue only if the checksum passes and all libraries resolve.
+
+For a new installation without an existing binary, set `bin` to a previously downloaded graph-node binary to use as the comparison baseline. Set the oracle's PG variables, IPFS_URL and NODE_MODULES for disposable services as described in [the oracle](../scripts/poi_oracle.sh). Have Foundry, solc 0.8.28, graph-cli and graph-ts installed.
+
+```bash
 OUT=$(mktemp -d)
 mkdir -p "$OUT/contract"
 touch "$OUT/contract/foundry.toml"
 OUT="$OUT" RUNS=1 STOCK_BIN="$bin" BLOOD_BIN="$candidate" \
   GRAPH_STAGE_TIMING_BLOCKS=1000 bash scripts/poi_oracle.sh
 grep -m1 'Stage timing' "$OUT/blood-1/graph-node.log"
+```
+
+To build from source instead, run this from the repository root. Independently built executables may have different checksums, and the required glibc version depends on the build host.
+
+```bash
+cargo build --release --locked -p graph-node --bin graph-node
 ```
 
 Continue only after all seven checks pass and all libraries resolve. Save the original once and replace the executable atomically.
@@ -221,7 +239,7 @@ sudo mv -T /usr/local/bin/graph-node.stock /usr/local/bin/graph-node && sudo sys
 
 **Measured from source.** ABI and PoI changes apply automatically. Unset, invalid or zero `GRAPH_STAGE_TIMING_BLOCKS` disables timing. Set it to `1000` in the service environment and restart for ongoing samples. Read them with `journalctl -u graph-node -g 'Stage timing' -n 5`. Leave `GRAPH_NATIVE_HANDLERS` unset. This branch has no native handler switch or implementation.
 
-**Inferred compatibility.** The diff adds no migrations or schema changes relative to the base. Use the matching upstream version for rollback. The build uses the default release target without host-specific CPU flags. Check shared library compatibility before moving it to another host. Cross-host execution and a live rollback were not tested.
+**Inferred compatibility.** The diff adds no migrations or schema changes relative to the base. Use the matching upstream version for rollback. The build uses the default release target without host-specific CPU flags. The released Linux x86_64 binary requires glibc 2.30 or newer. Check shared library compatibility before moving it to another host. Live rollback was not tested.
 
 ## Measured fallback smoke test
 
