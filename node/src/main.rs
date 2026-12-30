@@ -27,7 +27,13 @@ async fn main_inner() {
     env_logger::init();
 
     let env_vars = Arc::new(EnvVars::from_env().unwrap());
-    let opt = opt::Opt::parse();
+    let opt = opt::Opt::try_parse().unwrap_or_else(|err| {
+        if err.kind() == clap::error::ErrorKind::DisplayVersion {
+            println!("v{}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        err.exit()
+    });
 
     // Set up logger
     let logger = logger(opt.debug);
