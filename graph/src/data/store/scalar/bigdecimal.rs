@@ -717,7 +717,8 @@ mod test {
     #[test]
     fn normalized_matches_original_algorithm() {
         fn reference(bd: &BigDecimal) -> BigDecimal {
-            if bd == &BigDecimal::zero() {
+            // Decimal equality rescales zero by up to 6144 places under Miri.
+            if bd.as_bigint_and_exponent().0 == num_bigint::BigInt::from(0) {
                 return BigDecimal::zero();
             }
             let big_decimal = bd.0.with_prec(BigDecimal::MAX_SIGNFICANT_DIGITS as u64);
