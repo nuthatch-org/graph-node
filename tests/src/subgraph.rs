@@ -22,10 +22,33 @@ pub struct Subgraph {
     pub name: String,
     pub deployment: String,
     pub synced: bool,
+    chains: Vec<ChainStatus>,
     pub healthy: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChainStatus {
+    chain_head_block: Option<Block>,
+    latest_block: Option<Block>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Block {
+    hash: String,
+}
+
 impl Subgraph {
+    fn ready(&self) -> bool {
+        // The synced flag can become visible before the async writer commits the head.
+        !self.healthy
+            || (self.synced
+                && !self.chains.is_empty()
+                && self.chains.iter().all(|chain| {
+                    chain.latest_block.is_some() && chain.latest_block == chain.chain_head_block
+                }))
+    }
+
     pub fn dir(name: &str) -> TestFile {
         TestFile::new(&format!("integration-tests/{name}"))
     }
@@ -156,7 +179,7 @@ impl Subgraph {
         let start = Instant::now();
         while start.elapsed() <= CONFIG.timeout {
             if let Some(subgraph) = Self::status(name).await?
-                && (subgraph.synced || !subgraph.healthy)
+                && subgraph.ready()
             {
                 return Ok(subgraph);
             }
@@ -171,11 +194,13 @@ impl Subgraph {
             pub subgraph: String,
             pub health: String,
             pub synced: bool,
+            chains: Vec<ChainStatus>,
         }
 
         let query = format!(
             r#"query {{ status: indexingStatusesForSubgraphName(subgraphName: "{}") {{
               subgraph health synced
+              chains {{ chainHeadBlock {{ hash }} latestBlock {{ hash }} }}
             }} }}"#,
             name
         );
@@ -189,6 +214,7 @@ impl Subgraph {
             name: name.to_string(),
             deployment: status.subgraph,
             synced: status.synced,
+            chains: status.chains,
             healthy: status.health == "healthy",
         };
         Ok(Some(subgraph))
@@ -243,5 +269,37 @@ impl Subgraph {
             }
             sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_subgraph_waits_for_committed_head() {
+        let mut subgraph = Subgraph {
+            name: "topic-filter".into(),
+            deployment: "test".into(),
+            synced: true,
+            healthy: true,
+            chains: vec![],
+        };
+        assert!(!subgraph.ready());
+        subgraph.chains.push(ChainStatus {
+            chain_head_block: None,
+            latest_block: None,
+        });
+        assert!(!subgraph.ready());
+        let block = |hash: &str| Some(Block { hash: hash.into() });
+        subgraph.chains[0].chain_head_block = block("0x19");
+        subgraph.chains[0].latest_block = block("0x0f");
+        assert!(!subgraph.ready());
+        subgraph.chains[0].latest_block = block("0x19");
+        assert!(subgraph.ready());
+        subgraph.synced = false;
+        assert!(!subgraph.ready());
+        subgraph.healthy = false;
+        assert!(subgraph.ready());
     }
 }
