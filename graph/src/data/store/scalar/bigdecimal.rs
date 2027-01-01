@@ -30,7 +30,7 @@ pub struct BigDecimal(OldBigDecimal);
 
 impl From<OldBigDecimal> for BigDecimal {
     fn from(big_decimal: OldBigDecimal) -> Self {
-        BigDecimal(big_decimal).normalized()
+        BigDecimal(big_decimal).into_normalized()
     }
 }
 
@@ -88,6 +88,10 @@ impl BigDecimal {
     // is included in a released version supported by Diesel.
     #[must_use]
     pub fn normalized(&self) -> BigDecimal {
+        self.clone().into_normalized()
+    }
+
+    fn into_normalized(self) -> BigDecimal {
         if self.0.sign() == num_bigint::Sign::NoSign {
             return BigDecimal::zero();
         }
@@ -95,15 +99,25 @@ impl BigDecimal {
         // A magnitude below 2^112 has at most 34 decimal digits, so `with_prec(34)`
         // does not round it; it would only pad with zeros that are stripped again
         // below. Skip that padding for the common case.
-        let (bigint, exp) = self.0.as_bigint_and_exponent();
-        let (bigint, exp) = if bigint.bits() <= 112 {
-            (bigint, exp)
-        } else {
-            // Round to the maximum significant digits.
-            let big_decimal = self.0.with_prec(Self::MAX_SIGNFICANT_DIGITS as u64);
-            big_decimal.as_bigint_and_exponent()
-        };
+        let (bigint, exp) = self.0.into_bigint_and_exponent();
+        if bigint.bits() <= 112 {
+            // Nonzero and exactly representable. Keep the original allocation
+            // unless stripping decimal zeros actually changes the coefficient.
+            let mut value = bigint.to_i128().unwrap();
+            if value % 10 != 0 {
+                return BigDecimal(OldBigDecimal::new(bigint, exp));
+            }
+            let mut zeros = 0;
+            while value % 10 == 0 {
+                value /= 10;
+                zeros += 1;
+            }
+            return BigDecimal(OldBigDecimal::new(value.into(), exp - zeros));
+        }
 
+        let (bigint, exp) = OldBigDecimal::new(bigint, exp)
+            .with_prec(Self::MAX_SIGNFICANT_DIGITS as u64)
+            .into_bigint_and_exponent();
         let (sign, mut digits) = bigint.to_radix_be(10);
         let trailing_count = digits.iter().rev().take_while(|i| **i == 0).count();
         if trailing_count == 0 {
@@ -703,7 +717,8 @@ mod test {
     #[test]
     fn normalized_matches_original_algorithm() {
         fn reference(bd: &BigDecimal) -> BigDecimal {
-            if bd == &BigDecimal::zero() {
+            // Decimal equality rescales zero by up to 6144 places under Miri.
+            if bd.as_bigint_and_exponent().0 == num_bigint::BigInt::from(0) {
                 return BigDecimal::zero();
             }
             let big_decimal = bd.0.with_prec(BigDecimal::MAX_SIGNFICANT_DIGITS as u64);
@@ -714,6 +729,29 @@ mod test {
             let int_val = num_bigint::BigInt::from_radix_be(sign, &digits, 10).unwrap();
             let scale = exp - trailing_count as i64;
             BigDecimal(OldBigDecimal::new(int_val, scale))
+        }
+
+        // Start from raw coefficients so construction cannot hide a scale error.
+        for magnitude in [
+            1,
+            10,
+            1000,
+            10_i128.pow(33),
+            (1_i128 << 112) - 1,
+            1_i128 << 112,
+            10_i128.pow(34) + 5,
+            i128::MAX,
+        ] {
+            for value in [magnitude, -magnitude] {
+                for scale in [-6144, 0, 18, 6143] {
+                    let raw = BigDecimal(OldBigDecimal::new(value.into(), scale));
+                    assert_eq!(
+                        raw.normalized().as_bigint_and_exponent(),
+                        reference(&raw).as_bigint_and_exponent(),
+                        "coefficient {value}, scale {scale}"
+                    );
+                }
+            }
         }
 
         let cases = [

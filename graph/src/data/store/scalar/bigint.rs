@@ -82,15 +82,18 @@ mod big_int {
         }
 
         pub fn to_signed_bytes_le(&self) -> Vec<u8> {
-            use num_traits::ToPrimitive;
+            self.signed_bytes_le(&mut [0; 17]).into_owned()
+        }
 
-            // Fast path for values that fit in 128 bits: produce the minimal
-            // two's complement little-endian representation directly with one
-            // exact-size allocation instead of going through BigUint's digit
-            // conversion and growth.
+        /// Borrow caller storage for the minimal signed encoding of i128/u128
+        /// values. Positive u128 values may need a seventeenth sign byte.
+        pub fn signed_bytes_le<'a>(&self, bytes: &'a mut [u8; 17]) -> std::borrow::Cow<'a, [u8]> {
+            use num_traits::ToPrimitive;
+            use std::borrow::Cow;
+
             if let Some(v) = self.0.to_i128() {
-                let bytes = v.to_le_bytes();
-                let mut len = bytes.len();
+                bytes[..16].copy_from_slice(&v.to_le_bytes());
+                let mut len = 16;
                 if v < 0 {
                     while len > 1 && bytes[len - 1] == 0xff && (bytes[len - 2] & 0x80) != 0 {
                         len -= 1;
@@ -100,22 +103,21 @@ mod big_int {
                         len -= 1;
                     }
                 }
-                return bytes[..len].to_vec();
+                return Cow::Borrowed(&bytes[..len]);
             }
             if self.0.sign() != num_bigint::Sign::Minus {
                 if let Some(v) = self.0.to_u128() {
-                    let bytes = v.to_le_bytes();
-                    let mut len = bytes.len();
+                    bytes[..16].copy_from_slice(&v.to_le_bytes());
+                    let mut len = 16;
                     while len > 1 && bytes[len - 1] == 0 {
                         len -= 1;
                     }
                     let extra = usize::from(bytes[len - 1] & 0x80 != 0);
-                    let mut out = vec![0u8; len + extra];
-                    out[..len].copy_from_slice(&bytes[..len]);
-                    return out;
+                    bytes[len] = 0;
+                    return Cow::Borrowed(&bytes[..len + extra]);
                 }
             }
-            self.0.to_signed_bytes_le()
+            Cow::Owned(self.0.to_signed_bytes_le())
         }
 
         pub fn bits(&self) -> usize {
@@ -692,6 +694,11 @@ mod test {
         for value in bigint_test_values() {
             let (sign, magnitude) = value.to_bytes_le();
             let n = num_bigint::BigInt::from_bytes_le(sign, &magnitude);
+            let mut scratch = [0xff; 17];
+            assert_eq!(
+                value.signed_bytes_le(&mut scratch).as_ref(),
+                n.to_signed_bytes_le()
+            );
             assert_eq!(
                 value.to_signed_bytes_le(),
                 n.to_signed_bytes_le(),

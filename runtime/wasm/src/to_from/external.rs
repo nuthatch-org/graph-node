@@ -68,7 +68,8 @@ impl ToAscObj<AscBigInt> for BigInt {
         heap: &mut H,
         gas: &GasCounter,
     ) -> Result<AscBigInt, HostExportError> {
-        let bytes = self.to_signed_bytes_le();
+        let mut scratch = [0; 17];
+        let bytes = self.signed_bytes_le(&mut scratch);
         bytes.to_asc_obj(heap, gas).await
     }
 }
@@ -112,7 +113,8 @@ impl FromAscObj<AscBigDecimal> for BigDecimal {
         let digits: BigInt = asc_get(heap, big_decimal.digits, gas, depth)?;
         let exp: BigInt = asc_get(heap, big_decimal.exp, gas, depth)?;
 
-        let bytes = exp.to_signed_bytes_le();
+        let mut scratch = [0; 17];
+        let bytes = exp.signed_bytes_le(&mut scratch);
         let mut byte_array = if exp >= 0.into() { [0; 8] } else { [255; 8] };
         byte_array[..bytes.len()].copy_from_slice(&bytes);
         let big_decimal = BigDecimal::new(digits, i64::from_le_bytes(byte_array));
@@ -347,8 +349,7 @@ impl ToAscObj<AscEnum<StoreValueKind>> for store::Value {
                 bytes_obj.into()
             }
             Value::BigInt(big_int) => {
-                let bytes_obj: AscPtr<Uint8Array> =
-                    asc_new(heap, &*big_int.to_signed_bytes_le(), gas).await?;
+                let bytes_obj: AscPtr<Uint8Array> = asc_new(heap, big_int, gas).await?;
                 bytes_obj.into()
             }
         };

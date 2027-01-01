@@ -5,6 +5,9 @@ use graph_core::polling_monitor::ipfs_service;
 use graph_node::{launcher, opt};
 
 git_testament!(TESTAMENT);
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 lazy_static! {
     pub static ref MAX_BLOCKING_THREADS: usize = std::env::var("GRAPH_MAX_BLOCKING_THREADS")
