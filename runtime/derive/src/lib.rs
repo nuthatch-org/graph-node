@@ -73,27 +73,34 @@ fn asc_type_derive_struct(item_struct: ItemStruct) -> TokenStream {
     };
     let field_names2 = field_names.clone();
     let field_names3 = field_names.clone();
+    let field_names4 = field_names.clone();
     let field_types = match &item_struct.fields {
         Fields::Named(fields) => fields.named.iter().map(|field| &field.ty),
         _ => panic!("AscType can only be derived for structs with named fields"),
     };
     let field_types2 = field_types.clone();
+    let field_types3 = field_types.clone();
 
     // if no fields, return immediately
-    let (no_fields_return_bytes, no_fields_return_self) = if field_names.is_empty() {
-        (
-            quote! {
-                #![allow(unreachable_code)]
-                return Ok(Vec::new());
-            },
-            quote! {
-                #![allow(unreachable_code)]
-                return Ok(Self {});
-            },
-        )
-    } else {
-        (quote! {}, quote! {})
-    };
+    let (no_fields_return_bytes, no_fields_return_write, no_fields_return_self) =
+        if field_names.is_empty() {
+            (
+                quote! {
+                    #![allow(unreachable_code)]
+                    return Ok(Vec::new());
+                },
+                quote! {
+                    #![allow(unreachable_code)]
+                    return Ok(());
+                },
+                quote! {
+                    #![allow(unreachable_code)]
+                    return Ok(Self {});
+                },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
 
     TokenStream::from(quote! {
         impl #impl_generics graph::runtime::AscType for #struct_name #ty_generics #where_clause {
@@ -150,6 +157,52 @@ fn asc_type_derive_struct(item_struct: ItemStruct) -> TokenStream {
                 // _padding field to account for missing padding and pass this check.
                 assert_eq!(bytes.len(), in_memory_byte_count, "Alignment mismatch for {}, re-order fields or explicitely add a _padding field", stringify!(#struct_name));
                 Ok(bytes)
+            }
+
+            fn write_asc_bytes(&self, bytes: &mut Vec<u8>) -> Result<(), graph::runtime::DeterministicHostError> {
+                #no_fields_return_write
+
+                let start_len = bytes.len();
+                let in_memory_byte_count = std::mem::size_of::<Self>();
+
+                let mut offset = 0;
+                // max field alignment will also be struct alignment which we need to pad the end
+                let mut max_align = 0;
+
+                #(
+                    let field_align = std::mem::align_of::<#field_types3>();
+                    let misalignment = offset % field_align;
+
+                    if misalignment > 0 {
+                        let padding_size = field_align - misalignment;
+
+                        bytes.resize(bytes.len() + padding_size, 0);
+
+                        offset += padding_size;
+                    }
+
+                    let before = bytes.len();
+                    graph::runtime::AscType::write_asc_bytes(&self.#field_names4, bytes)?;
+                    let field_len = bytes.len() - before;
+
+                    offset += field_len;
+
+                    if max_align < field_align {
+                        max_align = field_align;
+                    }
+                )*
+
+                // pad end of struct data if needed
+                let struct_misalignment = offset % max_align;
+
+                if struct_misalignment > 0 {
+                    let padding_size = max_align - struct_misalignment;
+
+                    bytes.resize(bytes.len() + padding_size, 0);
+                }
+
+                assert_eq!(bytes.len() - start_len, in_memory_byte_count, "Alignment mismatch for {}, re-order fields or explicitely add a _padding field", stringify!(#struct_name));
+                Ok(())
             }
 
             #[allow(unused_variables)]
@@ -255,6 +308,7 @@ fn asc_type_derive_enum(item_enum: ItemEnum) -> TokenStream {
     let enum_name = &item_enum.ident;
     let enum_name_iter = std::iter::repeat(enum_name);
     let enum_name_iter2 = enum_name_iter.clone();
+    let enum_name_iter3 = enum_name_iter.clone();
     let (impl_generics, ty_generics, where_clause) = item_enum.generics.split_for_impl();
     let variant_paths: Vec<_> = item_enum
         .variants
@@ -267,6 +321,7 @@ fn asc_type_derive_enum(item_enum: ItemEnum) -> TokenStream {
     let variant_paths2 = variant_paths.clone();
     let variant_discriminant = 0..(variant_paths.len() as u32);
     let variant_discriminant2 = variant_discriminant.clone();
+    let variant_discriminant3 = variant_discriminant.clone();
 
     TokenStream::from(quote! {
         impl #impl_generics graph::runtime::AscType for #enum_name #ty_generics #where_clause {
@@ -275,6 +330,14 @@ fn asc_type_derive_enum(item_enum: ItemEnum) -> TokenStream {
                     #(#enum_name_iter::#variant_paths => #variant_discriminant,)*
                 };
                 discriminant.to_asc_bytes()
+            }
+
+            fn write_asc_bytes(&self, bytes: &mut Vec<u8>) -> Result<(), graph::runtime::DeterministicHostError> {
+                let discriminant: u32 = match self {
+                    #(#enum_name_iter3::#variant_paths => #variant_discriminant3,)*
+                };
+                bytes.extend_from_slice(&discriminant.to_le_bytes());
+                Ok(())
             }
 
             fn from_asc_bytes(asc_obj: &[u8], _api_version: &graph::semver::Version) -> Result<Self, graph::runtime::DeterministicHostError> {
