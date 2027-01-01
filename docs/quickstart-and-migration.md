@@ -1,7 +1,5 @@
 # Graph-node fork quickstart and migration guide
 
-Draft for Pete's approval.
-
 I built my own fork of graph-node. It is unofficial and not endorsed by The Graph. The current release is [v0.45.0-bloodrust.3](https://github.com/nuthatch-org/graph-node/releases/tag/v0.45.0-bloodrust.3), a prerelease. Try it on a copy of your database first.
 
 Requirements: Linux x86_64 with glibc 2.30 or newer. All commands below are for Bash.
@@ -79,8 +77,3 @@ export POSTGRES_URL=postgresql://graph:PASSWORD@localhost:5432/graph-node
 Do not create a new database for an existing installation, and do not use the demo's reduced reorg settings. Leave GRAPH_STORE_LZ4_TOAST unset during the first test; lz4 compression is disabled by default. The release notes report peak RAM usage 4 to 7 percent above stock.
 
 To roll back, stop the fork and start your saved stock binary with the same configuration. Do not delete the database.
-
-## Verification notes for Pete
-
-Checked 1 Jan 2027 against the [current release notes](https://github.com/nuthatch-org/graph-node/releases/tag/v0.45.0-bloodrust.3), the [fork README](https://github.com/nuthatch-org/graph-node/blob/71835c72796209a7be1498e5957058759a9862ad/README.md) and the [published quickstart](https://github.com/nuthatch-org/graph-node/blob/71835c72796209a7be1498e5957058759a9862ad/docs/quickstart-self-host.md).
-The current generic binary was downloaded, its SHA256 matched, and --version returned the documented version. Its help output confirms the startup flags above. The demo commands were checked against the downloaded script and documentation but were not rerun. The published quickstart records a timed run on 29 Dec 2026. An in-place migration and rollback of the current prerelease on an operator's database were not tested here.
