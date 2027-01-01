@@ -276,6 +276,15 @@ those.
   1.1 means that the subgraph will be pruned every time it contains 10%
   more history (in blocks) than its history limit. The default value is 1.2
   and the value must be at least 1.01
+- `GRAPH_STORE_REFUSE_PRUNED_POI`: when `true`, refuse a POI for a block
+  below the deployment's earliest retained block (pruned, or before the start
+  block) and log an error. `proofOfIndexing` returns `null`.
+  `publicProofsOfIndexing` fails the whole request with `Null value resolved
+  for non-null field`, because its result type has no nullable POI, so one
+  pruned block also loses the other answers in the same batch. By default
+  both return a POI hashed from incomplete data for such a block, as upstream
+  graph-node does (graphprotocol/graph-node#6751). Indexers using
+  `prune: auto` should turn this on. The default is `false`.
 - `GRAPH_STORE_HISTORY_REBUILD_THRESHOLD`,
   `GRAPH_STORE_HISTORY_DELETE_THRESHOLD`: when pruning, prune by copying
   the entities we will keep to new tables if we estimate that we will

@@ -12,6 +12,7 @@ use graph::components::store::{
 use graph::data::store::{Id, scalar};
 use graph::data::subgraph::schema::*;
 use graph::data::subgraph::*;
+use graph::env::ENV_VARS;
 use graph::semver::Version;
 use graph::{entity, prelude::*};
 use graph_store_postgres::{Shard, SubgraphStore as DieselSubgraphStore};
@@ -685,6 +686,15 @@ fn prune() {
             for block in 2..=5 {
                 check_at_block(&store, &src, strategy, block, vec!["1", "2", "3"]).await;
             }
+
+            assert_eq!(store.earliest_block_number(&src.hash).await?, 3);
+            assert_poi_below_earliest(&store, &src.hash, BLOCKS[2].clone(), 3).await;
+            assert!(
+                store
+                    .get_proof_of_indexing(&src.hash, &None, BLOCKS[3].clone())
+                    .await?
+                    .is_some()
+            );
             Ok(())
         })
     }
@@ -1047,4 +1057,78 @@ fn late_build_rebuilds_invalid_index() {
         assert!(index_is_valid(&src, "attr_0_3_user_email").await);
         Ok(())
     })
+}
+
+/// A POI below the earliest block (`startBlock - 1`) follows the same rule as a
+/// pruned one, also without pruning
+#[test]
+fn poi_below_start_block() {
+    run_test(|store, _| async move {
+        let id = DeploymentHash::new("startblocksubgraph").unwrap();
+        let schema = InputSchema::parse_latest(USER_GQL, id.clone()).unwrap();
+        let manifest = SubgraphManifest::<graph_chain_ethereum::Chain> {
+            id: id.clone(),
+            spec_version: Version::new(1, 3, 0),
+            features: Default::default(),
+            description: None,
+            repository: None,
+            schema: schema.clone(),
+            data_sources: vec![],
+            graft: None,
+            templates: vec![],
+            chain: PhantomData,
+            indexer_hints: None,
+        };
+        let mut yaml = serde_yaml::Mapping::new();
+        yaml.insert("dataSources".into(), Vec::<serde_yaml::Value>::new().into());
+        let yaml = serde_yaml::to_string(&yaml).unwrap();
+        // The registrar passes the block before the manifest's startBlock
+        let start = BLOCKS[4].clone();
+        let deployment = DeploymentCreate::new(yaml, &manifest, Some(start.clone()));
+        let loc = store
+            .create_subgraph_deployment(
+                SubgraphName::new("test/startblock").unwrap(),
+                &schema,
+                deployment,
+                NodeId::new("test").unwrap(),
+                "fake_network".to_string(),
+                SubgraphVersionSwitchingMode::Instant,
+            )
+            .await?;
+        store
+            .cheap_clone()
+            .writable(LOGGER.clone(), loc.id, Arc::new(Vec::new()))
+            .await?
+            .start_subgraph_deployment(&LOGGER)
+            .await?;
+
+        assert_eq!(store.earliest_block_number(&id).await?, start.number);
+
+        assert_poi_below_earliest(&store, &id, BLOCKS[2].clone(), start.number).await;
+        assert!(
+            store
+                .get_proof_of_indexing(&id, &None, start)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    })
+}
+
+/// With `GRAPH_STORE_REFUSE_PRUNED_POI` a POI below the earliest block is an
+/// error; by default it is still answered, as upstream graph-node does
+async fn assert_poi_below_earliest(
+    store: &DieselSubgraphStore,
+    id: &DeploymentHash,
+    block: BlockPtr,
+    earliest: BlockNumber,
+) {
+    let res = store.get_proof_of_indexing(id, &None, block).await;
+    if ENV_VARS.store.refuse_pruned_poi {
+        let err = res.expect_err("POI below the earliest block must be an error");
+        let expected = format!("starting at block number {earliest} ");
+        assert!(err.to_string().contains(&expected), "{err}");
+    } else {
+        assert!(res.expect("the default answers any block").is_some());
+    }
 }

@@ -1057,10 +1057,25 @@ impl DeploymentStore {
                 )]),
             );
             let entities = store
-                .execute_query::<Entity>(&mut conn, site, query)
+                .execute_query::<Entity>(&mut conn, site.cheap_clone(), query)
                 .await
                 .map(|(entities, _)| entities)
                 .map_err(StoreError::from)?;
+
+            // Checked after the query: pruning commits the new
+            // earliest_block_number before it deletes rows
+            if ENV_VARS.store.refuse_pruned_poi {
+                let earliest = deployment::state(&mut conn, &site)
+                    .await?
+                    .earliest_block_number;
+                if block_ptr.number < earliest {
+                    return Err(StoreError::QueryExecutionError(format!(
+                        "subgraph {} only has data starting at block number {} \
+                         and data for block number {} is therefore not available",
+                        site.deployment, earliest, block_ptr.number
+                    )));
+                }
+            }
             Some((entities, block_ptr))
         };
         let (entities, block_ptr) = if let Some((entities, bp)) = entities {
