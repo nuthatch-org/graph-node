@@ -23,39 +23,7 @@ chmod +x graph-node-generic
 
 The recommended binary is graph-node-generic. This prerelease reports v0.45.0-bloodrust.2+14 because it was built before tagging. That output is expected for this release.
 
-## Run a separate demo
-
-The demo steps in this section are per docs.
-
-The published demo script uses the older v0.45.0-bloodrust.2 release. It indexes a small range of The Graph's Gravatar subgraph with a disposable PostgreSQL database.
-
-Install PostgreSQL with the server, client and contrib extensions, and put initdb, pg_ctl, postgres and psql on PATH. Run the demo as a non-root user. Graph-node listens on all network interfaces and its admin API has no authentication, so block inbound access to ports 45400, 45420, 45430, 45440 and 45450.
-
-Start in another new, empty directory. The download below is pinned to the version of the script checked for this guide:
-
-```bash
-curl -fLO https://raw.githubusercontent.com/nuthatch-org/graph-node/71835c72796209a7be1498e5957058759a9862ad/scripts/quickstart.sh
-bash quickstart.sh download
-bash quickstart.sh postgres
-bash quickstart.sh node
-bash quickstart.sh deploy
-bash quickstart.sh query
-```
-
-The demo uses a public RPC endpoint and ignores inherited PostgreSQL and graph-node settings. Its reduced reorg threshold is only for the demo.
-
-To test rollback in this demo, prepare stock graph-node and then switch:
-
-```bash
-bash quickstart.sh prepare-rollback
-bash quickstart.sh rollback
-```
-
-Stop the demo when you are finished:
-
-```bash
-bash quickstart.sh stop
-```
+A quickstart demo is coming back once it's been rerun end to end.
 
 ## Move an existing installation from stock graph-node v0.45.0
 
@@ -74,6 +42,6 @@ export POSTGRES_URL=postgresql://graph:PASSWORD@localhost:5432/graph-node
 ./graph-node-generic --postgres-url $POSTGRES_URL --ethereum-rpc mainnet:archive:https://your-rpc.example --ipfs 127.0.0.1:5001
 ```
 
-Do not create a new database for an existing installation, and do not use the demo's reduced reorg settings. Leave GRAPH_STORE_LZ4_TOAST unset during the first test; lz4 compression is disabled by default. The release notes report peak RAM usage 4 to 7 percent above stock.
+Do not create a new database for an existing installation. Leave GRAPH_STORE_LZ4_TOAST unset during the first test; lz4 compression is disabled by default. The release notes report peak RAM usage 4 to 7 percent above stock.
 
 To roll back, stop the fork and start your saved stock binary with the same configuration. Do not delete the database.
