@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::advisory_lock::with_migration_lock;
-use crate::{PRIMARY_SHARD, Shard};
+use crate::{PRIMARY_SHARD, Shard, retry};
 
 use super::{ConnectionPool, ForeignServer, MigrationCount, PoolInner, PoolRole, PoolState};
 
@@ -138,7 +138,8 @@ impl PoolCoordinator {
     }
 
     /// Setup all pools the coordinator knows about and return the number of
-    /// pools that were successfully set up.
+    /// pools that were successfully set up. Waits for as long as the primary
+    /// is not available.
     ///
     /// # Panics
     ///
@@ -153,7 +154,7 @@ impl PoolCoordinator {
             .cloned()
             .collect::<Vec<_>>();
 
-        let res = self.setup(pools).await;
+        let res = retry::forever(logger, "database_setup", || self.setup(pools.clone())).await;
 
         match res {
             Ok(count) => {
@@ -310,5 +311,47 @@ impl PoolCoordinator {
         debug!(self.logger, "Database setup finished");
 
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn startup_waits_for_unavailable_primary() {
+        let logger = Logger::root(graph::slog::Discard, o!());
+        let registry = Arc::new(MetricsRegistry::new(
+            logger.clone(),
+            Arc::new(Default::default()),
+        ));
+        let coordinator = Arc::new(PoolCoordinator::new(&logger, Arc::new(vec![])));
+        // A missing Unix socket directory makes the store unavailable immediately.
+        let socket_dir =
+            std::env::temp_dir().join(format!("graph-startup-unavailable-{}", std::process::id()));
+        assert!(!socket_dir.exists());
+        let _pool = coordinator.clone().create_pool(
+            &logger,
+            "primary",
+            PoolRole::Main,
+            format!(
+                "postgresql:///startup_wait?host={}&connect_timeout=1",
+                socket_dir.display()
+            ),
+            1,
+            None,
+            registry,
+        );
+        assert!(matches!(
+            coordinator.setup(vec![]).await,
+            Err(StoreError::DatabaseUnavailable)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), coordinator.setup_all(&logger))
+                .await
+                .is_err(),
+            "startup must remain pending while the primary is unavailable"
+        );
     }
 }
