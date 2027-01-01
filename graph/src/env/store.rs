@@ -115,6 +115,13 @@ pub struct EnvVarsStore {
     /// blocks) than its history limit. The default value is 1.2 and the
     /// value must be at least 1.01
     pub history_slack_factor: f64,
+    /// Refuse a POI for a block below the deployment's earliest retained
+    /// block, instead of returning one hashed from incomplete data:
+    /// `proofOfIndexing` returns `null`, `publicProofsOfIndexing` fails the
+    /// request. Off by default because it changes API responses compared to
+    /// upstream.
+    /// Set by `GRAPH_STORE_REFUSE_PRUNED_POI`.
+    pub refuse_pruned_poi: bool,
     /// For how many prune runs per deployment to keep status information.
     /// Set by `GRAPH_STORE_HISTORY_KEEP_STATUS`. The default is 5
     pub prune_keep_history: usize,
@@ -239,6 +246,7 @@ impl TryFrom<InnerStore> for EnvVarsStore {
             rebuild_threshold: x.rebuild_threshold.0,
             delete_threshold: x.delete_threshold.0,
             history_slack_factor: x.history_slack_factor.0,
+            refuse_pruned_poi: x.refuse_pruned_poi.0,
             prune_keep_history: x.prune_keep_status,
             prune_disable_range_bound_estimation: x.prune_disable_range_bound_estimation,
             write_batch_duration: Duration::from_secs(x.write_batch_duration_in_secs),
@@ -337,6 +345,8 @@ pub struct InnerStore {
     delete_threshold: ZeroToOneF64,
     #[envconfig(from = "GRAPH_STORE_HISTORY_SLACK_FACTOR", default = "1.2")]
     history_slack_factor: HistorySlackF64,
+    #[envconfig(from = "GRAPH_STORE_REFUSE_PRUNED_POI", default = "false")]
+    refuse_pruned_poi: EnvVarBoolean,
     #[envconfig(from = "GRAPH_STORE_HISTORY_KEEP_STATUS", default = "5")]
     prune_keep_status: usize,
     #[envconfig(
