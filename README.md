@@ -165,3 +165,38 @@ Copyright &copy; 2018-2019 Graph Protocol, Inc. and contributors.
 The Graph is dual-licensed under the [MIT license](LICENSE-MIT) and the [Apache License, Version 2.0](LICENSE-APACHE).
 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either expressed or implied. See the License for the specific language governing permissions and limitations under the License.
+
+### Fixed-window drop-in check
+
+`python3 scripts/dropin-check.py` compares stock v0.45.0 with a bloodrust
+candidate on Base `uniswap-v4-base-3`, blocks 25350988 through 25352987.
+Prepare both nodes with the same pre-graft deployment derived from source CID
+`Qmbsc6XQWbiv4DfLVfaNciScqYLyDWUYjWzrFBbzzmRsMB` (see `scripts/tune.py`),
+retain historical PoI, and pause indexing at block 25352987 while keeping the
+status APIs available. Supply a JSON array of the 2000 canonical block hashes,
+in ascending block order. Configure two libpq service names outside the repo.
+
+```sh
+python3 scripts/dropin-check.py \
+  --stock-service dropin_stock --candidate-service dropin_candidate \
+  --stock-status http://localhost:8030/graphql \
+  --candidate-status http://localhost:9030/graphql \
+  --deployment "$DEPLOYMENT" --blocks block-hashes.json \
+  --stock-bin /path/to/stock/graph-node --candidate-bin /path/to/bloodrust/graph-node \
+  --output /tmp/dropin-receipt
+python3 scripts/dropin-check.py --self-test > /tmp/dropin-check-self-test.log
+```
+
+The output directory must be new. It receives both raw snapshots and, only on
+success, `receipt.json` with binary hashes. The command exits nonzero on missing
+proofs, incomplete windows or differences. It compares every per-block PoI and
+all entity version rows, excluding `vid` as in `scripts/poi_oracle.sh`; table
+names, duplicates and block ranges remain significant. The self-test plants
+PoI and entity mismatches and rejects incomplete or empty evidence.
+
+This command collects from existing nodes; it does not provision or start them.
+The operator must ensure the supplied binaries are those serving the endpoints
+and that the deployment is the expected fixture. Binary version strings alone
+cannot attest upstream provenance. This differential is not a CLI, migration,
+configuration or performance compatibility test. Live execution requires the
+prepared services and fixture; the local self-test needs only Python 3.
