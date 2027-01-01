@@ -208,6 +208,14 @@ pub struct Opt {
         help = "Port for the graphman GraphQL server"
     )]
     pub graphman_port: u16,
+
+    #[clap(
+        long,
+        value_name = "{HOST:PORT|URL}",
+        env = "GRAPH_AMP_FLIGHT_SERVICE_ADDRESS",
+        help = "The address of the Amp Flight gRPC service"
+    )]
+    pub amp_flight_service_address: Option<String>,
 }
 
 impl From<Opt> for config::Opt {
@@ -239,6 +247,56 @@ impl From<Opt> for config::Opt {
             ethereum_ws,
             ethereum_ipc,
             unsafe_config,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/fixtures/upstream_v0_45_0_opt.rs"]
+mod upstream;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn upstream_cli_surface() {
+        let mut actual = Opt::command();
+        let mut expected = upstream::Opt::command();
+        assert_eq!(
+            actual.render_long_help().to_string(),
+            expected.render_long_help().to_string()
+        );
+        for (actual, expected) in actual.get_arguments().zip(expected.get_arguments()) {
+            assert_eq!(actual.get_id(), expected.get_id());
+            assert_eq!(actual.get_env(), expected.get_env());
+            assert_eq!(actual.get_default_values(), expected.get_default_values());
+        }
+    }
+
+    #[test]
+    fn stock_amp_invocations() {
+        for address in ["http://localhost:1602", "localhost:1602"] {
+            for mut args in [
+                vec!["graph-node", "--config", "config.toml"],
+                vec![
+                    "graph-node",
+                    "--postgres-url",
+                    "postgresql://localhost/graph",
+                    "--ethereum-rpc",
+                    "mainnet:http://localhost:8545",
+                ],
+            ] {
+                args.extend(["--amp-flight-service-address", address]);
+                let actual = Opt::try_parse_from(&args).unwrap();
+                let expected = upstream::Opt::try_parse_from(&args).unwrap();
+                assert_eq!(actual.amp_flight_service_address.as_deref(), Some(address));
+                assert_eq!(
+                    actual.amp_flight_service_address,
+                    expected.amp_flight_service_address
+                );
+            }
         }
     }
 }
