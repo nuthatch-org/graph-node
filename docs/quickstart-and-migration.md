@@ -27,11 +27,12 @@ A quickstart demo is coming back once it's been rerun end to end.
 
 ## Move an existing installation from stock graph-node v0.45.0
 
-The current prerelease is described as a drop-in replacement for upstream v0.45.0, with the same configuration, CLI, database schema and API, and compatible migrations in both directions. This guide starts from upstream v0.45.0.
+The current prerelease is described as a drop-in replacement for upstream v0.45.0, with the same configuration, database schema and API, and compatible migrations in both directions. It uses the same CLI, except for the optional `--amp-flight-service-address`, which the fork doesn't accept yet (exit code 2). This guide starts from upstream v0.45.0.
 
 1. Download and verify the current prerelease using the commands above.
 2. Keep a copy of your current stock binary and configuration.
 3. Make a separate copy of your database using your existing backup procedure. Start the fork with your existing settings, changing the database connection so that it points only to that separate copy.
+   - Note for steps 3 and 4: if the fork and stock graph-node run on the same host at the same time, give the fork different ports. For example, append `--http-port 45600 --admin-port 45620 --index-node-port 45630 --metrics-port 45640 --graphman-port 45650` to the fork's start command. The defaults are 8000 for GraphQL HTTP, 8020 for admin, 8030 for the index node, 8040 for metrics and 8050 for graphman.
 4. Compare query results and proofs of indexing with stock graph-node.
 5. After that test, stop stock graph-node and start the fork with the existing configuration if you decide to switch.
 
