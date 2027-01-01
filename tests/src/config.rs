@@ -299,17 +299,21 @@ retention_hours = 0
 
     pub fn reset_database(&self) {
         use graph::prelude::diesel::{Connection, PgConnection};
+        // A migrated template from `scripts/pg_template.sh`, to skip migrations
+        let template = std::env::var("GRAPH_TEST_DB_TEMPLATE").ok();
+
         // The drop and create statements need to happen as separate statements
         let drop_db = format!(r#"drop database if exists "{}""#, self.db.name);
         let create_db = format!(
-            r#"create database "{}" template = 'template0' locale = 'C' encoding = 'UTF8'"#,
-            self.db.name
+            r#"create database "{}" template = '{}' locale = 'C' encoding = 'UTF8'"#,
+            self.db.name,
+            template.as_deref().unwrap_or("template0")
         );
         let setup = format!(
             r#"
-        create extension pg_trgm;
-        create extension btree_gist;
-        create extension postgres_fdw;
+        create extension if not exists pg_trgm;
+        create extension if not exists btree_gist;
+        create extension if not exists postgres_fdw;
         grant usage on foreign data wrapper postgres_fdw to "{}";
         "#,
             self.db.user
