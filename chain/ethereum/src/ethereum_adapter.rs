@@ -1208,6 +1208,31 @@ fn detect_null_block<T>(res: &Result<T, Error>) -> bool {
     }
 }
 
+impl EthereumAdapter {
+    /// Request the block with the given number once, without any retries.
+    /// Used to prefetch blocks, where a failure is handled by fetching the
+    /// block again later.
+    pub(crate) async fn try_block_by_number(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<AnyBlock>, Error> {
+        let request = async {
+            self.alloy
+                .get_block_by_number(alloy::rpc::types::BlockNumberOrTag::Number(number as u64))
+                .full()
+                .await
+                .map_err(Error::from)
+        };
+        let res = tokio::time::timeout(self.settings.json_rpc_timeout, request)
+            .await
+            .map_err(|_| anyhow!("Ethereum node took too long to return block {}", number))?;
+        if detect_null_block(&res) {
+            return Ok(None);
+        }
+        res
+    }
+}
+
 #[async_trait]
 impl EthereumAdapterTrait for EthereumAdapter {
     fn provider(&self) -> &str {

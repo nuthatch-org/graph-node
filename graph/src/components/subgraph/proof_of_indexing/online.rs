@@ -24,6 +24,9 @@ pub struct BlockEventStream {
     vec_length: u64,
     handler_start: u64,
     block_index: u64,
+    /// Precomputed `FieldAddress` prefix for events in this block, used by the
+    /// fast hasher to avoid recomputing the constant part of the address.
+    fast_prefix: u128,
     hasher: Hashers,
 }
 
@@ -107,11 +110,16 @@ fn traverse_seq_no(counts: &[u64]) -> Blake3SeqNo {
 impl BlockEventStream {
     fn new(block_number: BlockNumber, version: ProofOfIndexingVersion) -> Self {
         let block_index: u64 = block_number.try_into().unwrap();
+        // Prefix of the event address:
+        // kvp -> v, PoICausalityRegion.blocks: Result<Vec<Block>>,
+        // Result<Vec<Block>> -> [i], Block.events -> Vec<ProofOfIndexingEvent>
+        let fast_prefix = u128::root().child(1).child(0).child(block_index).child(0);
 
         Self {
             vec_length: 0,
             handler_start: 0,
             block_index,
+            fast_prefix,
             hasher: Hashers::new(version),
         }
     }
@@ -152,14 +160,23 @@ impl BlockEventStream {
     }
 
     fn write(&mut self, event: &ProofOfIndexingEvent<'_>) {
-        let children = &[
-            1,                // kvp -> v
-            0,                // PoICausalityRegion.blocks: Result<Vec<Block>>
-            self.block_index, // Result<Vec<Block>> -> [i]
-            0,                // Block.events -> Vec<ProofOfIndexingEvent>
-            self.vec_length,
-        ];
-        self.hasher.write(&event, children);
+        match &mut self.hasher {
+            Hashers::Fast(fast) => {
+                let addr = self.fast_prefix.child(self.vec_length);
+                StableHash::stable_hash(event, addr, fast);
+            }
+            Hashers::Legacy(legacy) => {
+                let children = &[
+                    1,                // kvp -> v
+                    0,                // PoICausalityRegion.blocks: Result<Vec<Block>>
+                    self.block_index, // Result<Vec<Block>> -> [i]
+                    0,                // Block.events -> Vec<ProofOfIndexingEvent>
+                    self.vec_length,
+                ];
+                let seq_no = traverse_seq_no(children);
+                StableHashLegacy::stable_hash(event, seq_no, legacy);
+            }
+        }
         self.vec_length += 1;
     }
 
@@ -175,7 +192,10 @@ pub struct ProofOfIndexing {
     /// some data sources (eg: IPFS files) may be unreliable and therefore cannot mix
     /// state with other data sources. This may also give us some freedom to change
     /// the order of triggers in the future.
-    per_causality_region: HashMap<Id, BlockEventStream>,
+    ///
+    /// Keyed by the causality region name directly so lookups by `&str` do not
+    /// have to allocate an `Id::String` for every event.
+    per_causality_region: HashMap<String, BlockEventStream>,
 }
 
 impl fmt::Debug for ProofOfIndexing {
@@ -236,19 +256,22 @@ impl ProofOfIndexing {
     where
         F: FnOnce(&mut BlockEventStream) -> T,
     {
-        let causality_region = Id::String(causality_region.to_owned().into());
-        if let Some(causality_region) = self.per_causality_region.get_mut(&causality_region) {
-            f(causality_region)
+        if let Some(entry) = self.per_causality_region.get_mut(causality_region) {
+            f(entry)
         } else {
             let mut entry = BlockEventStream::new(self.block_number, self.version);
             let result = f(&mut entry);
-            self.per_causality_region.insert(causality_region, entry);
+            self.per_causality_region
+                .insert(causality_region.to_owned(), entry);
             result
         }
     }
 
     pub fn take(self) -> HashMap<Id, BlockEventStream> {
         self.per_causality_region
+            .into_iter()
+            .map(|(region, stream)| (Id::String(region.into()), stream))
+            .collect()
     }
 
     pub fn get_block(&self) -> BlockNumber {

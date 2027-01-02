@@ -1,0 +1,28 @@
+{
+  "env": {
+    "ETHEREUM_POLLING_INTERVAL": 5000,
+    "GRAPH_ENTITY_CACHE_SIZE": 256000,
+    "GRAPH_ETHEREUM_BLOCK_INGESTOR_MAX_CONCURRENT_JSON_RPC_CALLS_FOR_TXN_RECEIPTS": 64,
+    "GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE": 1000,
+    "GRAPH_QUERY_CACHE_MAX_MEM": 512,
+    "GRAPH_STORE_WRITE_BATCH_MEMOIZE": "true",
+    "STORE_CONNECTION_POOL_SIZE": 32
+  },
+  "postgres": {
+    "effective_io_concurrency": 200,
+    "shared_buffers": "4096MB",
+    "work_mem": "10MB"
+  },
+  "reasons": [
+    "Pool capped at 32 and a quarter of 200 connections for 32 usable threads.",
+    "Reserve 1/32 of 16384 MiB for query cache (up to 1024), 1/4 for shared buffers (up to 8192).",
+    "Budget work memory across 200 connections and eight operations per connection.",
+    "Use NVMe concurrency from transport and profile.",
+    "Poll every 5000 ms given RPC ok, median 96.5 ms.",
+    "Use 1000 blocks per range. Slow RPC or heavy handlers reduce it. Light NVMe workloads double it only with a declared RPC limit of 2000 or more (heavy=False, fast=True, declared limit=none).",
+    "Allow 64 concurrent receipt requests, four per thread or two on slow RPC, capped at 64.",
+    "Budget 16 KB per MiB of RAM for entity caching, capped at 256000 KB for 16384 MiB.",
+    "Keep built-in Wasm paths and default write memoization to reuse repeated store operations.",
+    "Leave native handlers unset. Require both binary markers (found=False) and exclusively the audited Base deployment."
+  ]
+}

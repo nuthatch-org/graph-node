@@ -1,0 +1,19 @@
+type Account @entity(immutable: false) {
+  id: Bytes!
+  balance: BigInt!
+  transferCount: Int!
+}
+
+type Transfer @entity(immutable: true) {
+  id: Bytes!
+  from: Account!
+  to: Account!
+  value: BigInt!
+  blockNumber: BigInt!
+}
+
+type Stats @entity(immutable: false) {
+  id: ID!
+  transfers: Int!
+  volume: BigInt!
+}

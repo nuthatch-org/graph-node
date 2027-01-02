@@ -55,6 +55,10 @@ pub trait IntoTrap {
 /// Use `AscPtr::erased` to convert `AscPtr<T>` into `AscPtr<()>`.
 #[async_trait]
 pub trait ToAscPtr {
+    fn native_event(&self) -> Option<crate::native_handlers::NativeEvent> {
+        None
+    }
+
     async fn to_asc_ptr<H: AscHeap + Send>(
         self,
         heap: &mut H,

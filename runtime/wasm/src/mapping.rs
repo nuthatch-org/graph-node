@@ -33,10 +33,16 @@ where
 {
     static THREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+    let native = crate::native_handlers::enabled(
+        &subgraph_id,
+        std::env::var(crate::native_handlers::ENV_VAR)
+            .ok()
+            .as_deref(),
+    );
     let valid_module = Arc::new(ValidModule::new(&logger, raw_module, timeout)?);
 
     // Create channel for event handling requests
-    let (mapping_request_sender, mapping_request_receiver) = mpsc::channel(100);
+    let (mapping_request_sender, mapping_request_receiver) = mpsc::channel::<WasmRequest<C>>(100);
 
     // It used to be that we had to create a dedicated thread since wasmtime
     // instances were not `Send` and could therefore not be scheduled by the
@@ -70,6 +76,22 @@ where
                 let logger = ctx.logger.clone();
 
                 let handle_fut = async {
+                    if native && ctx.debug_fork.is_none() && !ctx.instrument {
+                        let WasmRequestInner::TriggerRequest(trigger) = &inner;
+                        if crate::native_handlers::supports(trigger.handler_name())
+                            && let MappingTrigger::Onchain(log) = &trigger.trigger
+                            && let Some(event) = log.native_event()
+                        {
+                            let _section = host_metrics.stopwatch.start_section("run_handler");
+                            return crate::native_handlers::process(
+                                ctx,
+                                trigger.handler_name(),
+                                event,
+                                &host_metrics,
+                            )
+                            .await;
+                        }
+                    }
                     let result = instantiate_module::<C>(
                         valid_module.cheap_clone(),
                         ctx,

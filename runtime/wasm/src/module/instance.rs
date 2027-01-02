@@ -109,7 +109,7 @@ impl WasmInstance {
         Ok(wasm_ctx.take_state())
     }
 
-    pub(crate) async fn handle_trigger<C: Blockchain>(
+    pub async fn handle_trigger<C: Blockchain>(
         mut self,
         trigger: TriggerWithHandler<MappingTrigger<C>>,
     ) -> Result<(BlockState, Gas), MappingError>

@@ -8,13 +8,11 @@ use graph::abi;
 use graph::prelude::alloy;
 use graph::prelude::alloy::consensus::TxReceipt;
 use graph::prelude::alloy::network::ReceiptResponse;
+use graph::prelude::alloy::primitives::U256;
 use graph::prelude::alloy::rpc::types::{Log, TransactionReceipt};
-use graph::{
-    prelude::BigInt,
-    runtime::{
-        AscHeap, AscIndexId, AscPtr, AscType, DeterministicHostError, FromAscObj, HostExportError,
-        IndexForAscTypeId, ToAscObj, asc_get, asc_new, asc_new_or_null, gas::GasCounter,
-    },
+use graph::runtime::{
+    AscHeap, AscIndexId, AscPtr, AscType, DeterministicHostError, FromAscObj, HostExportError,
+    IndexForAscTypeId, ToAscObj, asc_get, asc_new, asc_new_or_null, gas::GasCounter,
 };
 use graph_runtime_derive::AscType;
 use graph_runtime_wasm::asc_abi::class::{
@@ -429,6 +427,70 @@ where
     const INDEX_ASC_TYPE_ID: IndexForAscTypeId = IndexForAscTypeId::EthereumCall;
 }
 
+/// Encodes an unsigned integer given as little-endian magnitude bytes into the
+/// minimal signed two's complement little-endian representation used by
+/// `BigInt` (and therefore by the Asc heap). Returns the number of bytes.
+fn encode_unsigned_signed_le<const N: usize>(le: [u8; N], buf: &mut [u8; 33]) -> usize {
+    let mut len = N;
+    while len > 1 && le[len - 1] == 0 {
+        len -= 1;
+    }
+    buf[..len].copy_from_slice(&le[..len]);
+    if buf[len - 1] & 0x80 != 0 {
+        buf[len] = 0;
+        len += 1;
+    }
+    len
+}
+
+/// Converts an unsigned integer directly to `AscBigInt` without allocating an
+/// intermediate `BigInt`. Produces exactly the same bytes as
+/// `BigInt::from(value).to_signed_bytes_le()`.
+struct AscU64BigInt(u64);
+
+#[async_trait]
+impl ToAscObj<AscBigInt> for AscU64BigInt {
+    async fn to_asc_obj<H: AscHeap + ?Sized>(
+        &self,
+        heap: &mut H,
+        gas: &GasCounter,
+    ) -> Result<AscBigInt, HostExportError> {
+        let mut buf = [0u8; 33];
+        let len = encode_unsigned_signed_le(self.0.to_le_bytes(), &mut buf);
+        buf[..len].to_asc_obj(heap, gas).await
+    }
+}
+
+struct AscU128BigInt(u128);
+
+#[async_trait]
+impl ToAscObj<AscBigInt> for AscU128BigInt {
+    async fn to_asc_obj<H: AscHeap + ?Sized>(
+        &self,
+        heap: &mut H,
+        gas: &GasCounter,
+    ) -> Result<AscBigInt, HostExportError> {
+        let mut buf = [0u8; 33];
+        let len = encode_unsigned_signed_le(self.0.to_le_bytes(), &mut buf);
+        buf[..len].to_asc_obj(heap, gas).await
+    }
+}
+
+struct AscU256BigInt<'a>(&'a U256);
+
+#[async_trait]
+impl ToAscObj<AscBigInt> for AscU256BigInt<'_> {
+    async fn to_asc_obj<H: AscHeap + ?Sized>(
+        &self,
+        heap: &mut H,
+        gas: &GasCounter,
+    ) -> Result<AscBigInt, HostExportError> {
+        let mut buf = [0u8; 33];
+        let len = encode_unsigned_signed_le(self.0.to_le_bytes::<32>(), &mut buf);
+        buf[..len].to_asc_obj(heap, gas).await
+    }
+}
+
 #[async_trait]
 impl<'a> ToAscObj<AscEthereumBlock> for EthereumBlockData<'a> {
     async fn to_asc_obj<H: AscHeap + ?Sized>(
@@ -446,17 +508,12 @@ impl<'a> ToAscObj<AscEthereumBlock> for EthereumBlockData<'a> {
             state_root: asc_new(heap, self.state_root(), gas).await?,
             transactions_root: asc_new(heap, self.transactions_root(), gas).await?,
             receipts_root: asc_new(heap, self.receipts_root(), gas).await?,
-            number: asc_new(heap, &BigInt::from(self.number()), gas).await?,
-            gas_used: asc_new(heap, &BigInt::from(self.gas_used()), gas).await?,
-            gas_limit: asc_new(heap, &BigInt::from(self.gas_limit()), gas).await?,
-            timestamp: asc_new(heap, &BigInt::from(self.timestamp()), gas).await?,
-            difficulty: asc_new(heap, &BigInt::from_unsigned_u256(self.difficulty()), gas).await?,
-            total_difficulty: asc_new(
-                heap,
-                &BigInt::from_unsigned_u256(self.total_difficulty()),
-                gas,
-            )
-            .await?,
+            number: asc_new(heap, &AscU64BigInt(self.number()), gas).await?,
+            gas_used: asc_new(heap, &AscU64BigInt(self.gas_used()), gas).await?,
+            gas_limit: asc_new(heap, &AscU64BigInt(self.gas_limit()), gas).await?,
+            timestamp: asc_new(heap, &AscU64BigInt(self.timestamp()), gas).await?,
+            difficulty: asc_new(heap, &AscU256BigInt(self.difficulty()), gas).await?,
+            total_difficulty: asc_new(heap, &AscU256BigInt(self.total_difficulty()), gas).await?,
             size,
         })
     }
@@ -480,17 +537,12 @@ impl<'a> ToAscObj<AscEthereumBlock_0_0_6> for EthereumBlockData<'a> {
             state_root: asc_new(heap, self.state_root(), gas).await?,
             transactions_root: asc_new(heap, self.transactions_root(), gas).await?,
             receipts_root: asc_new(heap, self.receipts_root(), gas).await?,
-            number: asc_new(heap, &BigInt::from(self.number()), gas).await?,
-            gas_used: asc_new(heap, &BigInt::from(self.gas_used()), gas).await?,
-            gas_limit: asc_new(heap, &BigInt::from(self.gas_limit()), gas).await?,
-            timestamp: asc_new(heap, &BigInt::from(self.timestamp()), gas).await?,
-            difficulty: asc_new(heap, &BigInt::from_unsigned_u256(self.difficulty()), gas).await?,
-            total_difficulty: asc_new(
-                heap,
-                &BigInt::from_unsigned_u256(self.total_difficulty()),
-                gas,
-            )
-            .await?,
+            number: asc_new(heap, &AscU64BigInt(self.number()), gas).await?,
+            gas_used: asc_new(heap, &AscU64BigInt(self.gas_used()), gas).await?,
+            gas_limit: asc_new(heap, &AscU64BigInt(self.gas_limit()), gas).await?,
+            timestamp: asc_new(heap, &AscU64BigInt(self.timestamp()), gas).await?,
+            difficulty: asc_new(heap, &AscU256BigInt(self.difficulty()), gas).await?,
+            total_difficulty: asc_new(heap, &AscU256BigInt(self.total_difficulty()), gas).await?,
             size,
             base_fee_per_block,
         })
@@ -506,12 +558,12 @@ impl<'a> ToAscObj<AscEthereumTransaction_0_0_1> for EthereumTransactionData<'a> 
     ) -> Result<AscEthereumTransaction_0_0_1, HostExportError> {
         Ok(AscEthereumTransaction_0_0_1 {
             hash: asc_new(heap, &self.hash(), gas).await?,
-            index: asc_new(heap, &BigInt::from(self.index()), gas).await?,
+            index: asc_new(heap, &AscU64BigInt(self.index()), gas).await?,
             from: asc_new(heap, &self.from(), gas).await?,
             to: asc_new_or_null(heap, &self.to(), gas).await?,
-            value: asc_new(heap, &BigInt::from_unsigned_u256(&self.value()), gas).await?,
-            gas_limit: asc_new(heap, &BigInt::from(self.gas_limit()), gas).await?,
-            gas_price: asc_new(heap, &BigInt::from(self.gas_price()), gas).await?,
+            value: asc_new(heap, &AscU256BigInt(&self.value()), gas).await?,
+            gas_limit: asc_new(heap, &AscU64BigInt(self.gas_limit()), gas).await?,
+            gas_price: asc_new(heap, &AscU128BigInt(self.gas_price()), gas).await?,
         })
     }
 }
@@ -525,12 +577,12 @@ impl<'a> ToAscObj<AscEthereumTransaction_0_0_2> for EthereumTransactionData<'a> 
     ) -> Result<AscEthereumTransaction_0_0_2, HostExportError> {
         Ok(AscEthereumTransaction_0_0_2 {
             hash: asc_new(heap, &self.hash(), gas).await?,
-            index: asc_new(heap, &BigInt::from(self.index()), gas).await?,
+            index: asc_new(heap, &AscU64BigInt(self.index()), gas).await?,
             from: asc_new(heap, &self.from(), gas).await?,
             to: asc_new_or_null(heap, &self.to(), gas).await?,
-            value: asc_new(heap, &BigInt::from_unsigned_u256(&self.value()), gas).await?,
-            gas_limit: asc_new(heap, &BigInt::from(self.gas_limit()), gas).await?,
-            gas_price: asc_new(heap, &BigInt::from(self.gas_price()), gas).await?,
+            value: asc_new(heap, &AscU256BigInt(&self.value()), gas).await?,
+            gas_limit: asc_new(heap, &AscU64BigInt(self.gas_limit()), gas).await?,
+            gas_price: asc_new(heap, &AscU128BigInt(self.gas_price()), gas).await?,
             input: asc_new(heap, self.input(), gas).await?,
         })
     }
@@ -545,14 +597,14 @@ impl<'a> ToAscObj<AscEthereumTransaction_0_0_6> for EthereumTransactionData<'a> 
     ) -> Result<AscEthereumTransaction_0_0_6, HostExportError> {
         Ok(AscEthereumTransaction_0_0_6 {
             hash: asc_new(heap, &self.hash(), gas).await?,
-            index: asc_new(heap, &BigInt::from(self.index()), gas).await?,
+            index: asc_new(heap, &AscU64BigInt(self.index()), gas).await?,
             from: asc_new(heap, &self.from(), gas).await?,
             to: asc_new_or_null(heap, &self.to(), gas).await?,
-            value: asc_new(heap, &BigInt::from_unsigned_u256(&self.value()), gas).await?,
-            gas_limit: asc_new(heap, &BigInt::from(self.gas_limit()), gas).await?,
-            gas_price: asc_new(heap, &BigInt::from(self.gas_price()), gas).await?,
+            value: asc_new(heap, &AscU256BigInt(&self.value()), gas).await?,
+            gas_limit: asc_new(heap, &AscU64BigInt(self.gas_limit()), gas).await?,
+            gas_price: asc_new(heap, &AscU128BigInt(self.gas_price()), gas).await?,
             input: asc_new(heap, self.input(), gas).await?,
-            nonce: asc_new(heap, &BigInt::from(self.nonce()), gas).await?,
+            nonce: asc_new(heap, &AscU64BigInt(self.nonce()), gas).await?,
         })
     }
 }
@@ -572,8 +624,8 @@ where
     ) -> Result<AscEthereumEvent<T, B>, HostExportError> {
         Ok(AscEthereumEvent {
             address: asc_new(heap, self.address(), gas).await?,
-            log_index: asc_new(heap, &BigInt::from(self.log_index()), gas).await?,
-            transaction_log_index: asc_new(heap, &BigInt::from(self.transaction_log_index()), gas)
+            log_index: asc_new(heap, &AscU64BigInt(self.log_index()), gas).await?,
+            transaction_log_index: asc_new(heap, &AscU64BigInt(self.transaction_log_index()), gas)
                 .await?,
             log_type: asc_new_or_null(heap, &self.log_type().as_ref(), gas).await?,
             block: asc_new::<B, EthereumBlockData, _>(heap, &self.block, gas).await?,
@@ -634,7 +686,7 @@ async fn asc_new_or_null_u256<H: AscHeap + ?Sized>(
     gas: &GasCounter,
 ) -> Result<AscPtr<AscBigInt>, HostExportError> {
     match value {
-        Some(value) => asc_new(heap, &BigInt::from_unsigned_u256(value), gas).await,
+        Some(value) => asc_new(heap, &AscU256BigInt(value), gas).await,
         None => Ok(AscPtr::null()),
     }
 }
@@ -645,7 +697,7 @@ async fn asc_new_or_null_u64<H: AscHeap + ?Sized>(
     gas: &GasCounter,
 ) -> Result<AscPtr<AscBigInt>, HostExportError> {
     match value {
-        Some(value) => asc_new(heap, &BigInt::from(*value), gas).await,
+        Some(value) => asc_new(heap, &AscU64BigInt(*value), gas).await,
         None => Ok(AscPtr::null()),
     }
 }
@@ -695,17 +747,17 @@ impl ToAscObj<AscEthereumTransactionReceipt>
                 "Transaction index is missing"
             )))?;
         let status = match self.inner.status_or_post_state().as_eip658() {
-            Some(success) => asc_new(heap, &BigInt::from(success as u64), gas).await?,
+            Some(success) => asc_new(heap, &AscU64BigInt(success as u64), gas).await?,
             None => AscPtr::null(), // Pre-EIP-658 (pre-Byzantium) receipt
         };
         Ok(AscEthereumTransactionReceipt {
             transaction_hash: asc_new(heap, &self.transaction_hash, gas).await?,
-            transaction_index: asc_new(heap, &BigInt::from(transaction_index), gas).await?,
+            transaction_index: asc_new(heap, &AscU64BigInt(transaction_index), gas).await?,
             block_hash: asc_new_or_null(heap, &self.block_hash, gas).await?,
             block_number: asc_new_or_null_u64(heap, &self.block_number, gas).await?,
-            cumulative_gas_used: asc_new(heap, &BigInt::from(self.cumulative_gas_used()), gas)
+            cumulative_gas_used: asc_new(heap, &AscU64BigInt(self.cumulative_gas_used()), gas)
                 .await?,
-            gas_used: asc_new(heap, &BigInt::from(self.gas_used), gas).await?,
+            gas_used: asc_new(heap, &AscU64BigInt(self.gas_used), gas).await?,
             contract_address: asc_new_or_null(heap, &self.contract_address, gas).await?,
             logs: asc_new(heap, &self.logs(), gas).await?,
             status,
@@ -789,5 +841,53 @@ impl ToAscObj<AscLogParam> for abi::DynSolParam {
             name: asc_new(heap, self.name.as_str(), gas).await?,
             value: asc_new(heap, &self.value, gas).await?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use graph::prelude::alloy::primitives::U256;
+
+    use super::{AscU64BigInt, AscU128BigInt, encode_unsigned_signed_le};
+    use graph::prelude::BigInt;
+
+    #[test]
+    fn unsigned_big_int_encoding_matches_bigint() {
+        for v in [0u64, 1, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, u64::MAX] {
+            let mut buf = [0u8; 33];
+            let len = encode_unsigned_signed_le(v.to_le_bytes(), &mut buf);
+            assert_eq!(
+                &buf[..len],
+                BigInt::from(v).to_signed_bytes_le().as_slice(),
+                "u64 mismatch for {v}"
+            );
+            let _ = AscU64BigInt(v);
+        }
+        for v in [0u128, 1, 0x7f, 0x80, 0xff, u128::MAX] {
+            let mut buf = [0u8; 33];
+            let len = encode_unsigned_signed_le(v.to_le_bytes(), &mut buf);
+            assert_eq!(
+                &buf[..len],
+                BigInt::from(v).to_signed_bytes_le().as_slice(),
+                "u128 mismatch for {v}"
+            );
+            let _ = AscU128BigInt(v);
+        }
+        for v in [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(u128::MAX),
+            U256::MAX,
+        ] {
+            let mut buf = [0u8; 33];
+            let len = encode_unsigned_signed_le(v.to_le_bytes::<32>(), &mut buf);
+            assert_eq!(
+                &buf[..len],
+                BigInt::from_unsigned_u256(&v)
+                    .to_signed_bytes_le()
+                    .as_slice(),
+                "u256 mismatch for {v}"
+            );
+        }
     }
 }
