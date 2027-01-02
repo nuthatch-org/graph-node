@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod allocator;
+
 use clap::Parser as _;
 use git_testament::git_testament;
 use graph::{env::EnvVars, log::logger, prelude::*};
