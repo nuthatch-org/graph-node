@@ -298,9 +298,12 @@ those.
 - `GRAPH_ETHEREUM_BLOCK_RECEIPTS_CHECK_TIMEOUT`: Timeout for checking
   `eth_getBlockReceipts` support during chain startup, if this times out
   individual transaction receipts will be fetched instead. Defaults to 10s.
-- `GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION`: During the coping of a subgraph
-  postponing creation of certain indexes (btree, attribute based ones), would
-  speed up syncing
+- `GRAPH_POSTPONE_ATTRIBUTE_INDEX_CREATION`: Defer nonessential B-tree
+  attribute indexes on new deployments until near chain head (default: true).
+  Set to false for eager creation. Previously deferred indexes still build
+  at catch-up after a restart. Queries may be slower until the build finishes.
+- `GRAPH_POSTPONE_INDEXES_CREATION_THRESHOLD`: Start building deferred indexes
+  concurrently when this many blocks or fewer remain (default: 10).
 - `GRAPH_STORE_INSERT_EXTRA_COLS`: Makes it possible to work around bugs in
   the subgraph writing code that manifest as Postgres errors saying 'number
   of parameters must be between 0 and 65535' Such errors are always
