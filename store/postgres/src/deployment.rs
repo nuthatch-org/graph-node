@@ -469,6 +469,7 @@ async fn reset_reorg_count(conn: &mut AsyncPgConnection, site: &Site) -> StoreRe
 pub async fn transact_block(
     conn: &mut AsyncPgConnection,
     site: &Site,
+    first_block: BlockNumber,
     ptr: &BlockPtr,
     firehose_cursor: &FirehoseCursor,
     count: i32,
@@ -478,18 +479,18 @@ pub async fn transact_block(
 
     let count_sql = entity_count_sql(count);
 
-    // Sanity check: The processing direction is forward.
+    // Reject overlap anywhere in the batch, including writes from a stale runner.
     //
     // Performance note: This costs us an extra DB query on every update. We used to put this in the
     // `where` clause of the `update` statement, but that caused Postgres to use bitmap scans instead
     // of a simple primary key lookup. So a separate query it is.
     let block_ptr = block_ptr(conn, site).await?;
     if let Some(block_ptr_from) = block_ptr
-        && block_ptr_from.number >= ptr.number
+        && block_ptr_from.number >= first_block
     {
         return Err(StoreError::DuplicateBlockProcessing(
             site.deployment.clone(),
-            ptr.number,
+            first_block,
         ));
     }
 
