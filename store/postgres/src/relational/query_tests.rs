@@ -200,7 +200,7 @@ fn test_id_type_casting(table: &crate::relational::Table, expected_cast: &str, t
     );
 }
 
-fn insert_sql_for_schema(gql: &str, entity_type_name: &str) -> String {
+fn insert_sql_for_schema(gql: &str, entity_type_name: &str, count: usize) -> String {
     use graph::components::store::write::EntityModification;
 
     let layout = test_layout(gql);
@@ -208,23 +208,32 @@ fn insert_sql_for_schema(gql: &str, entity_type_name: &str) -> String {
     let et = schema.entity_type(entity_type_name).unwrap();
     let table = layout.table_for_entity(&et).unwrap();
 
-    let mut entity = entity! { schema => id: "test1" };
-    entity.set_vid(1).unwrap();
-    let key = et.key(graph::data::store::Id::String("test1".into()));
-    let emod = EntityModification::Insert {
-        key,
-        data: Arc::new(entity),
-        block: 1,
-        end: None,
-    };
-
-    let mut group = RowGroup::new(et);
-    group.push(emod, 1).unwrap();
-
-    let chunks: Vec<_> = group.write_chunks(100).collect();
+    let mut group = RowGroup::new(et.clone());
+    for i in 0..count {
+        let id = format!("test{i}");
+        let mut entity = entity! { schema => id: id.clone() };
+        entity.set_vid(i as i64).unwrap();
+        let key = et.key(entity.id());
+        group
+            .push(EntityModification::insert(key, entity, 1), 1)
+            .unwrap();
+    }
+    let chunks: Vec<_> = group.write_chunks(count).collect();
     let chunk = &chunks[0];
     let query = InsertQuery::new(table.as_ref(), chunk).unwrap();
     debug_query::<Pg, _>(&query).to_string()
+}
+
+#[test]
+fn immutable_batch_switches_to_column_binds() {
+    let schema = "type Thing @entity(immutable: true, skipDuplicates: true) { id: String! }";
+    assert!(insert_sql_for_schema(schema, "Thing", 127).contains("values"));
+    let sql = insert_sql_for_schema(schema, "Thing", 128);
+    assert!(sql.contains("select * from unnest("));
+    assert!(!sql.contains("$4"));
+    assert!(sql.contains("DO NOTHING"));
+    let mutable = "type Thing @entity(immutable: false) { id: String! }";
+    assert!(insert_sql_for_schema(mutable, "Thing", 128).contains("values"));
 }
 
 #[test]
@@ -233,7 +242,7 @@ fn skip_duplicates_insert_generates_on_conflict() {
     type Thing @entity(immutable: true, skipDuplicates: true) {
         id: String!
     }";
-    let sql = insert_sql_for_schema(schema, "Thing");
+    let sql = insert_sql_for_schema(schema, "Thing", 1);
     assert!(
         sql.contains("ON CONFLICT"),
         "Expected ON CONFLICT in SQL for skip_duplicates immutable table, got: {}",
@@ -252,7 +261,7 @@ fn default_immutable_insert_has_no_on_conflict_skip_duplicates() {
     type Thing @entity(immutable: true) {
         id: String!
     }";
-    let sql = insert_sql_for_schema(schema, "Thing");
+    let sql = insert_sql_for_schema(schema, "Thing", 1);
     assert!(
         !sql.contains("ON CONFLICT"),
         "Default immutable table should NOT have ON CONFLICT, got: {}",

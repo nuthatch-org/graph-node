@@ -10,8 +10,8 @@ use diesel::pg::Pg;
 use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel::query_dsl::RunQueryDsl;
 use diesel::result::{Error as DieselError, QueryResult};
-use diesel::sql_types::Untyped;
 use diesel::sql_types::{Array, BigInt, Binary, Bool, Int8, Integer, Jsonb, Text, Timestamptz};
+use diesel::sql_types::{Nullable, Untyped};
 use graph::components::store::write::{EntityWrite, RowGroup, WriteChunk};
 use graph::components::store::{Child as StoreChild, DerivedEntityQuery};
 
@@ -2422,10 +2422,114 @@ impl<'a> InsertRow<'a> {
     }
 }
 
+// Keep the same chunk and conflict handling as VALUES, but send one binary
+// array per column. Small batches avoid the cost of transposing the rows.
+const UNNEST_MIN_ROWS: usize = 128;
+
+#[derive(Debug)]
+enum InsertArray<'a> {
+    Text(Vec<Option<&'a str>>),
+    Bytes(Vec<Option<&'a [u8]>>),
+    Int(Vec<Option<i32>>),
+    Int8(Vec<Option<i64>>),
+    Bool(Vec<Option<bool>>),
+    Timestamp(Vec<Option<scalar::Timestamp>>),
+    Numeric(Vec<Option<String>>),
+    Blocks(Vec<i32>),
+    Regions(Vec<CausalityRegion>),
+    Vids(Vec<i64>),
+}
+
+impl<'a> InsertArray<'a> {
+    fn transpose(table: &Table, columns: &[&Column], rows: &[InsertRow<'a>]) -> Option<Vec<Self>> {
+        if !table.immutable || rows.len() < UNNEST_MIN_ROWS {
+            return None;
+        }
+        let mut arrays = Vec::with_capacity(columns.len() + 3);
+        for (index, column) in columns.iter().enumerate() {
+            if column.is_list() {
+                return None;
+            }
+            // Fall back to VALUES for conversions that need per-row SQL or
+            // owned buffers. Never drop a null slot from a parallel array.
+            macro_rules! collect_column {
+                ($variant:ident, $pattern:pat => $value:expr) => {{
+                    let mut values = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let InsertValue::Value(q) = &row.values[index] else {
+                            return None;
+                        };
+                        values.push(match &q.value {
+                            SqlValue::Null => None,
+                            $pattern => Some($value),
+                            _ => return None,
+                        });
+                    }
+                    Self::$variant(values)
+                }};
+            }
+            arrays.push(match column.column_type {
+                ColumnType::String => collect_column!(Text, SqlValue::Text(v) => v.as_str()),
+                ColumnType::Bytes => collect_column!(Bytes, SqlValue::Bytes(v) => v.as_slice()),
+                ColumnType::Int => collect_column!(Int, SqlValue::Int(v) => *v),
+                ColumnType::Int8 => collect_column!(Int8, SqlValue::Int8(v) => *v),
+                ColumnType::Boolean => collect_column!(Bool, SqlValue::Bool(v) => *v),
+                ColumnType::Timestamp => collect_column!(Timestamp, SqlValue::Timestamp(v) => *v),
+                ColumnType::BigDecimal | ColumnType::BigInt => {
+                    collect_column!(Numeric, SqlValue::Numeric(v) => v.clone())
+                }
+                ColumnType::Enum(_) | ColumnType::TSVector(_) => return None,
+            });
+        }
+        arrays.push(Self::Blocks(
+            rows.iter()
+                .map(|row| match row.br_value {
+                    BlockRangeValue::Immutable(block) => block,
+                    BlockRangeValue::Mutable(_) => unreachable!(),
+                })
+                .collect(),
+        ));
+        if table.has_causality_region {
+            arrays.push(Self::Regions(
+                rows.iter().map(|row| row.causality_region).collect(),
+            ));
+        }
+        if table.object.has_vid_seq() {
+            arrays.push(Self::Vids(rows.iter().map(|row| row.vid).collect()));
+        }
+        Some(arrays)
+    }
+
+    fn bind<'b>(&'b self, out: &mut AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        match self {
+            Self::Text(v) => out.push_bind_param::<Array<Nullable<Text>>, _>(v),
+            Self::Bytes(v) => out.push_bind_param::<Array<Nullable<Binary>>, _>(v),
+            Self::Int(v) => out.push_bind_param::<Array<Nullable<Integer>>, _>(v),
+            Self::Int8(v) => out.push_bind_param::<Array<Nullable<Int8>>, _>(v),
+            Self::Bool(v) => out.push_bind_param::<Array<Nullable<Bool>>, _>(v),
+            Self::Timestamp(v) => out.push_bind_param::<Array<Nullable<Timestamptz>>, _>(v),
+            Self::Numeric(v) => {
+                out.push_bind_param::<Array<Nullable<Text>>, _>(v)?;
+                out.push_sql("::numeric[]");
+                Ok(())
+            }
+            Self::Blocks(v) => out.push_bind_param::<Array<Integer>, _>(v),
+            Self::Regions(v) => out.push_bind_param::<Array<Integer>, _>(v),
+            Self::Vids(v) => out.push_bind_param::<Array<BigInt>, _>(v),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum InsertData<'a> {
+    Rows(Vec<InsertRow<'a>>),
+    Arrays(Vec<InsertArray<'a>>),
+}
+
 #[derive(Debug)]
 pub struct InsertQuery<'a> {
     table: &'a Table,
-    rows: Vec<InsertRow<'a>>,
+    data: InsertData<'a>,
     unique_columns: Vec<&'a Column>,
 }
 
@@ -2453,7 +2557,10 @@ impl<'a> InsertQuery<'a> {
 
         Ok(InsertQuery {
             table,
-            rows,
+            data: match InsertArray::transpose(table, &unique_columns, &rows) {
+                Some(arrays) => InsertData::Arrays(arrays),
+                None => InsertData::Rows(rows),
+            },
             unique_columns,
         })
     }
@@ -2476,7 +2583,7 @@ impl<'a> InsertQuery<'a> {
 
         Ok(InsertQuery {
             table,
-            rows,
+            data: InsertData::Rows(rows),
             unique_columns,
         })
     }
@@ -2563,30 +2670,45 @@ impl<'a> QueryFragment<Pg> for InsertQuery<'a> {
         if has_vid_seq {
             out.push_sql(", vid");
         }
-        out.push_sql(") values\n");
+        match &self.data {
+            InsertData::Arrays(arrays) => {
+                // Storage order determines which duplicate wins and the order
+                // in which PostgreSQL assigns default VIDs.
+                out.push_sql(") select * from unnest(");
+                for (i, array) in arrays.iter().enumerate() {
+                    if i > 0 {
+                        out.push_sql(", ");
+                    }
+                    array.bind(out)?;
+                }
+                out.push_sql(")");
+            }
+            InsertData::Rows(rows) => {
+                out.push_sql(") values\n");
 
-        for (i, row) in self.rows.iter().enumerate() {
-            if i > 0 {
-                out.push_sql(",\n");
-            }
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 {
+                        out.push_sql(",\n");
+                    }
 
-            out.push_sql("(");
-            for iv in &row.values {
-                iv.walk_ast(out.reborrow())?;
-                out.push_sql(", ");
+                    out.push_sql("(");
+                    for iv in &row.values {
+                        iv.walk_ast(out.reborrow())?;
+                        out.push_sql(", ");
+                    }
+                    row.br_value.walk_ast(out.reborrow())?;
+                    if self.table.has_causality_region {
+                        out.push_sql(", ");
+                        out.push_bind_param::<Integer, _>(&row.causality_region)?;
+                    };
+                    if has_vid_seq {
+                        out.push_sql(", ");
+                        out.push_bind_param::<BigInt, _>(&row.vid)?;
+                    }
+                    out.push_sql(")");
+                }
             }
-            row.br_value.walk_ast(out.reborrow())?;
-            if self.table.has_causality_region {
-                out.push_sql(", ");
-                out.push_bind_param::<Integer, _>(&row.causality_region)?;
-            };
-            if has_vid_seq {
-                out.push_sql(", ");
-                out.push_bind_param::<BigInt, _>(&row.vid)?;
-            }
-            out.push_sql(")");
         }
-
         if self.table.immutable && self.table.skip_duplicates {
             out.push_sql("\n ON CONFLICT (");
             out.push_identifier(self.table.primary_key().name.as_str())?;

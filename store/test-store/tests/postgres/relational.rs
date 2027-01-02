@@ -686,6 +686,39 @@ async fn find_changes_with_immutable_entities() {
 }
 
 #[graph::test]
+async fn immutable_batch_preserves_nulls_vids_and_skipped_duplicates_on_revert() {
+    run_test_with_conn(async |conn| {
+        remove_schema(conn).await;
+        let layout = create_schema_from(conn,
+            "type Event @entity(immutable: true, skipDuplicates: true) { id: ID!, value: Int, amount: BigInt! }"
+        ).await;
+        let schema = &layout.input_schema;
+        let ty = schema.entity_type("Event").unwrap();
+        let original = entity! { schema => id: "event64", value: -1, amount: BigInt::from(1), vid: 1i64 };
+        insert_entity_at(conn, &layout, &ty, vec![original.clone()], 1).await;
+        let events: Vec<_> = (0..129i32).map(|i| {
+            let id = format!("event{i}");
+            let vid = 1000 + i64::from(i);
+            let amount = BigInt::from(i);
+            if i % 2 == 0 {
+                entity! { schema => id: id, amount: amount, vid: vid }
+            } else {
+                entity! { schema => id: id, value: i, amount: amount, vid: vid }
+            }
+        }).collect();
+        insert_entity_at(conn, &layout, &ty, events.clone(), 2).await;
+        let previous = vec![EntityOperation::Set { key: ty.key(original.id()), data: original }];
+        assert_changes_at(conn, &layout, 1, previous.clone()).await;
+        let expected = events.into_iter().enumerate().filter(|(i, _)| *i != 64)
+            .map(|(_, data)| EntityOperation::Set { key: ty.key(data.id()), data }).collect();
+        assert_changes_at(conn, &layout, 2, expected).await;
+        layout.revert_block(conn, 2).await.unwrap();
+        assert_changes_at(conn, &layout, 2, vec![]).await;
+        assert_changes_at(conn, &layout, 1, previous).await;
+    }).await;
+}
+
+#[graph::test]
 async fn find_changes_with_only_immutable_entities() {
     run_test_with_conn(async |conn| {
         remove_schema(conn).await;
