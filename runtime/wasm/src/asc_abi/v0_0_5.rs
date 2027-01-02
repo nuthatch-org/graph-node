@@ -28,11 +28,7 @@ pub struct ArrayBuffer {
 
 impl ArrayBuffer {
     pub fn new<T: AscType>(values: &[T]) -> Result<Self, DeterministicHostError> {
-        let mut content = Vec::new();
-        for value in values {
-            let asc_bytes = value.to_asc_bytes()?;
-            content.extend(&asc_bytes);
-        }
+        let content = T::slice_to_asc_bytes(values)?;
 
         if content.len() > u32::MAX as usize {
             return Err(DeterministicHostError::from(anyhow::anyhow!(
@@ -67,17 +63,23 @@ impl ArrayBuffer {
 
 impl AscType for ArrayBuffer {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
-        let mut asc_layout: Vec<u8> = Vec::new();
+        let mut asc_layout: Vec<u8> = Vec::with_capacity(self.content.len() + 16);
+        self.write_asc_bytes(&mut asc_layout)?;
+        Ok(asc_layout)
+    }
 
-        asc_layout.extend(self.content.iter());
+    fn write_asc_bytes(&self, asc_layout: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        let start_len = asc_layout.len();
+        asc_layout.extend_from_slice(&self.content);
 
         // Allocate extra capacity to next power of two, as required by asc.
         let total_size = self.byte_length as usize + HEADER_SIZE;
         let total_capacity = total_size.next_power_of_two();
         let extra_capacity = total_capacity - total_size;
-        asc_layout.extend(std::iter::repeat_n(0, extra_capacity));
+        asc_layout.resize(asc_layout.len() + extra_capacity, 0);
+        debug_assert_eq!(asc_layout.len() - start_len, total_capacity - HEADER_SIZE);
 
-        Ok(asc_layout)
+        Ok(())
     }
 
     fn from_asc_bytes(
@@ -175,8 +177,9 @@ pub struct AscString {
 }
 
 impl AscString {
-    pub fn new(content: &[u16]) -> Result<Self, DeterministicHostError> {
-        if size_of_val(content) > u32::MAX as usize {
+    pub fn new(content: impl Into<Box<[u16]>>) -> Result<Self, DeterministicHostError> {
+        let content = content.into();
+        if size_of_val(&*content) > u32::MAX as usize {
             return Err(DeterministicHostError::from(anyhow!(
                 "string cannot fit in WASM memory"
             )));
@@ -184,14 +187,20 @@ impl AscString {
 
         Ok(AscString {
             byte_length: content.len() as u32,
-            content: content.into(),
+            content,
         })
     }
 }
 
 impl AscType for AscString {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
-        let mut content: Vec<u8> = Vec::new();
+        let mut content: Vec<u8> = Vec::with_capacity(self.content.len() * 2 + 16);
+        self.write_asc_bytes(&mut content)?;
+        Ok(content)
+    }
+
+    fn write_asc_bytes(&self, content: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        content.reserve(self.content.len() * 2);
 
         // Write the code points, in little-endian (LE) order.
         for &code_unit in self.content.iter() {
@@ -205,9 +214,9 @@ impl AscType for AscString {
         let total_size = (self.byte_length as usize * 2) + header_size;
         let total_capacity = total_size.next_power_of_two();
         let extra_capacity = total_capacity - total_size;
-        content.extend(std::iter::repeat_n(0, extra_capacity));
+        content.resize(content.len() + extra_capacity, 0);
 
-        Ok(content)
+        Ok(())
     }
 
     /// The Rust representation of an Asc object as layed out in Asc memory.
@@ -225,7 +234,7 @@ impl AscType for AscString {
         // This way, it can encode code points in the range from 0
         // to 0x10FFFF.
 
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity(asc_obj.len() / 2);
         for pair in asc_obj.chunks(2) {
             let code_point_bytes = [
                 pair[0],
@@ -238,7 +247,7 @@ impl AscType for AscString {
             let code_point = u16::from_le_bytes(code_point_bytes);
             content.push(code_point);
         }
-        AscString::new(&content)
+        AscString::new(content)
     }
 
     fn content_len(&self, _asc_bytes: &[u8]) -> usize {

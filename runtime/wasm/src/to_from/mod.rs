@@ -64,7 +64,7 @@ impl ToAscObj<AscString> for str {
         _gas: &GasCounter,
     ) -> Result<AscString, HostExportError> {
         Ok(AscString::new(
-            &self.encode_utf16().collect::<Vec<_>>(),
+            self.encode_utf16().collect::<Vec<_>>(),
             heap.api_version(),
         )?)
     }
@@ -78,7 +78,7 @@ impl ToAscObj<AscString> for &str {
         _gas: &GasCounter,
     ) -> Result<AscString, HostExportError> {
         Ok(AscString::new(
-            &self.encode_utf16().collect::<Vec<_>>(),
+            self.encode_utf16().collect::<Vec<_>>(),
             heap.api_version(),
         )?)
     }

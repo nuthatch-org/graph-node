@@ -888,3 +888,17 @@ type Data @entity(immutable: true) {
     block: Block!
 }
 "#;
+
+#[test]
+fn lz4_toast_is_opt_in() {
+    let layout = test_layout(THING_GQL);
+    let column = &layout.table("thing").unwrap().columns[0];
+
+    let ddl = |lz4| {
+        let mut out = String::new();
+        column.as_ddl(&mut out, lz4).unwrap();
+        out
+    };
+    assert!(!ddl(false).contains("compression"));
+    assert!(ddl(true).contains("text compression lz4 not null"));
+}

@@ -88,16 +88,28 @@ impl BigDecimal {
     // is included in a released version supported by Diesel.
     #[must_use]
     pub fn normalized(&self) -> BigDecimal {
-        if self == &BigDecimal::zero() {
+        if self.0.sign() == num_bigint::Sign::NoSign {
             return BigDecimal::zero();
         }
 
-        // Round to the maximum significant digits.
-        let big_decimal = self.0.with_prec(Self::MAX_SIGNFICANT_DIGITS as u64);
+        // A magnitude below 2^112 has at most 34 decimal digits, so `with_prec(34)`
+        // does not round it; it would only pad with zeros that are stripped again
+        // below. Skip that padding for the common case.
+        let (bigint, exp) = self.0.as_bigint_and_exponent();
+        let (bigint, exp) = if bigint.bits() <= 112 {
+            (bigint, exp)
+        } else {
+            // Round to the maximum significant digits.
+            let big_decimal = self.0.with_prec(Self::MAX_SIGNFICANT_DIGITS as u64);
+            big_decimal.as_bigint_and_exponent()
+        };
 
-        let (bigint, exp) = big_decimal.as_bigint_and_exponent();
         let (sign, mut digits) = bigint.to_radix_be(10);
         let trailing_count = digits.iter().rev().take_while(|i| **i == 0).count();
+        if trailing_count == 0 {
+            return BigDecimal(OldBigDecimal::new(bigint, exp));
+        }
+
         digits.truncate(digits.len() - trailing_count);
         let int_val = num_bigint::BigInt::from_radix_be(sign, &digits, 10).unwrap();
         let scale = exp - trailing_count as i64;
@@ -685,6 +697,59 @@ mod test {
             assert_eq!(not_normalized.normalized(), normalized);
             assert_eq!(not_normalized.normalized().to_string(), string);
             assert_eq!(normalized.to_string(), string);
+        }
+    }
+
+    #[test]
+    fn normalized_matches_original_algorithm() {
+        fn reference(bd: &BigDecimal) -> BigDecimal {
+            if bd == &BigDecimal::zero() {
+                return BigDecimal::zero();
+            }
+            let big_decimal = bd.0.with_prec(BigDecimal::MAX_SIGNFICANT_DIGITS as u64);
+            let (bigint, exp) = big_decimal.as_bigint_and_exponent();
+            let (sign, mut digits) = bigint.to_radix_be(10);
+            let trailing_count = digits.iter().rev().take_while(|i| **i == 0).count();
+            digits.truncate(digits.len() - trailing_count);
+            let int_val = num_bigint::BigInt::from_radix_be(sign, &digits, 10).unwrap();
+            let scale = exp - trailing_count as i64;
+            BigDecimal(OldBigDecimal::new(int_val, scale))
+        }
+
+        let cases = [
+            ("0", 0),
+            ("0.000", 3),
+            ("1", 0),
+            ("10", 0),
+            ("100000000000000000000000000000000", 0),
+            ("9999999999999999999999999999999999", 0),
+            ("10000000000000000000000000000000000", 0),
+            ("123.456789012345678901234567890123456789", 0),
+            ("-123.456789012345678901234567890123456789", 0),
+            ("0.000000000000000000000000000000000001", 0),
+            ("2", -100),
+            ("5", 40),
+            ("123450000000000000000000000000000000000", 0),
+            ("9.999999999999999999999999999999999999999", 0),
+        ];
+        for (s, exp) in cases {
+            let bd = if s == "0" || s == "0.000" {
+                BigDecimal::new(BigInt::from(0), exp)
+            } else if let Ok(v) = s.parse::<i128>() {
+                BigDecimal::new(BigInt::from(v), exp)
+            } else {
+                let (bigint, scale) = OldBigDecimal::from_str(s).unwrap().as_bigint_and_exponent();
+                BigDecimal(OldBigDecimal::new(bigint, scale))
+            };
+            assert_eq!(
+                bd.normalized(),
+                reference(&bd),
+                "normalized mismatch for {} exp {}",
+                s,
+                exp
+            );
+            // Normalization is idempotent.
+            assert_eq!(bd.normalized().normalized(), bd.normalized());
         }
     }
 

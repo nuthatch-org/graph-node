@@ -28,12 +28,7 @@ pub struct ArrayBuffer {
 
 impl ArrayBuffer {
     pub fn new<T: AscType>(values: &[T]) -> Result<Self, DeterministicHostError> {
-        let mut content = Vec::new();
-        for value in values {
-            let asc_bytes = value.to_asc_bytes()?;
-            // An `AscValue` has size equal to alignment, no padding required.
-            content.extend(&asc_bytes);
-        }
+        let content = T::slice_to_asc_bytes(values)?;
 
         if content.len() > u32::MAX as usize {
             return Err(DeterministicHostError::from(anyhow::anyhow!(
@@ -85,21 +80,27 @@ impl ArrayBuffer {
 impl AscType for ArrayBuffer {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
         let mut asc_layout: Vec<u8> = Vec::new();
+        asc_layout.reserve(self.byte_length as usize + 16);
+        self.write_asc_bytes(&mut asc_layout)?;
+        Ok(asc_layout)
+    }
 
+    fn write_asc_bytes(&self, asc_layout: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        let start_len = asc_layout.len();
         let byte_length: [u8; 4] = self.byte_length.to_le_bytes();
-        asc_layout.extend(byte_length);
-        asc_layout.extend(self.padding);
-        asc_layout.extend(self.content.iter());
+        asc_layout.extend_from_slice(&byte_length);
+        asc_layout.extend_from_slice(&self.padding);
+        asc_layout.extend_from_slice(&self.content);
 
         // Allocate extra capacity to next power of two, as required by asc.
         let header_size = size_of_val(&byte_length) + size_of_val(&self.padding);
         let total_size = self.byte_length as usize + header_size;
         let total_capacity = total_size.next_power_of_two();
         let extra_capacity = total_capacity - total_size;
-        asc_layout.extend(std::iter::repeat_n(0, extra_capacity));
-        assert_eq!(asc_layout.len(), total_capacity);
+        asc_layout.resize(asc_layout.len() + extra_capacity, 0);
+        assert_eq!(asc_layout.len() - start_len, total_capacity);
 
-        Ok(asc_layout)
+        Ok(())
     }
 
     /// The Rust representation of an Asc object as layed out in Asc memory.
@@ -193,8 +194,9 @@ pub struct AscString {
 }
 
 impl AscString {
-    pub fn new(content: &[u16]) -> Result<Self, DeterministicHostError> {
-        if size_of_val(content) > u32::MAX as usize {
+    pub fn new(content: impl Into<Box<[u16]>>) -> Result<Self, DeterministicHostError> {
+        let content = content.into();
+        if size_of_val(&*content) > u32::MAX as usize {
             return Err(DeterministicHostError::from(anyhow!(
                 "string cannot fit in WASM memory"
             )));
@@ -202,27 +204,29 @@ impl AscString {
 
         Ok(AscString {
             length: content.len() as u32,
-            content: content.into(),
+            content,
         })
     }
 }
 
 impl AscType for AscString {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
-        let mut asc_layout: Vec<u8> = Vec::new();
+        let mut asc_layout: Vec<u8> = Vec::with_capacity(4 + self.content.len() * 2);
+        self.write_asc_bytes(&mut asc_layout)?;
+        Ok(asc_layout)
+    }
 
+    fn write_asc_bytes(&self, asc_layout: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
         let length: [u8; 4] = self.length.to_le_bytes();
-        asc_layout.extend(length);
+        asc_layout.extend_from_slice(&length);
+        asc_layout.reserve(self.content.len() * 2);
 
         // Write the code points, in little-endian (LE) order.
         for &code_unit in self.content.iter() {
-            let low_byte = code_unit as u8;
-            let high_byte = (code_unit >> 8) as u8;
-            asc_layout.push(low_byte);
-            asc_layout.push(high_byte);
+            asc_layout.extend_from_slice(&code_unit.to_le_bytes());
         }
 
-        Ok(asc_layout)
+        Ok(())
     }
 
     /// The Rust representation of an Asc object as layed out in Asc memory.
@@ -266,14 +270,14 @@ impl AscType for AscString {
         // to 0x10FFFF.
 
         // Read the content.
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity((asc_obj.len() - offset) / 2);
         while offset < asc_obj.len() {
             let code_point_bytes = [asc_obj[offset], asc_obj[offset + 1]];
             let code_point = u16::from_le_bytes(code_point_bytes);
             content.push(code_point);
             offset += size_of::<u16>();
         }
-        AscString::new(&content)
+        AscString::new(content)
     }
 
     fn asc_size<H: AscHeap + ?Sized>(

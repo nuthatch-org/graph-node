@@ -962,7 +962,11 @@ impl PoolInner {
 
         tokio::task::spawn_blocking(move || {
             diesel::Connection::transaction::<_, StoreError, _>(&mut conn, |conn| {
-                migrate_schema(&logger, conn)
+                let count = migrate_schema(&logger, conn)?;
+                if ENV_VARS.store.lz4_toast {
+                    diesel::connection::SimpleConnection::batch_execute(conn, LZ4_ETHEREUM_BLOCKS)?;
+                }
+                Ok(count)
             })
         })
         .await
@@ -1087,6 +1091,22 @@ impl PoolInner {
 }
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
+
+/// Run on startup when `GRAPH_STORE_LZ4_TOAST` is set. It is deliberately
+/// not a migration so that a default start leaves the schema as upstream
+/// creates it. The check avoids taking an exclusive lock on every start
+const LZ4_ETHEREUM_BLOCKS: &str = "
+do $$
+begin
+  if exists (select 1 from pg_attribute
+              where attrelid = to_regclass('public.ethereum_blocks')
+                and attname = 'data'
+                and attcompression <> 'l') then
+    alter table public.ethereum_blocks alter column data set compression lz4;
+  end if;
+end
+$$;
+";
 
 struct MigrationCount {
     old: usize,

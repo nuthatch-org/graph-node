@@ -1,3 +1,4 @@
+use crate::ancestor_prefetch::{AncestorPrefetch, IngestBlock, walk_missing_parents};
 use crate::{ENV_VARS, chain::BlockFinality};
 use crate::{EthereumAdapter, EthereumAdapterTrait as _};
 use async_trait::async_trait;
@@ -12,8 +13,8 @@ use graph::{
     blockchain::{BlockHash, BlockIngestor, BlockPtr, IngestorError},
     cheap_clone::CheapClone,
     prelude::{
-        ChainStore, Error, EthereumBlockWithCalls, LogCode, Logger, debug, error, info, tokio,
-        trace, warn,
+        BlockNumber, ChainStore, Error, EthereumBlock, EthereumBlockWithCalls, LogCode, Logger,
+        debug, error, info, tokio, trace, warn,
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -104,6 +105,8 @@ impl PollingBlockIngestor {
             }
         }
 
+        let head_number = head_block_ptr_opt.as_ref().map(|ptr| ptr.number);
+
         // Compare latest block with head ptr, alert user if far behind
         match head_block_ptr_opt {
             None => {
@@ -141,8 +144,8 @@ impl PollingBlockIngestor {
         // Might be a no-op if latest block is one that we have seen.
         // ingest_blocks will return a (potentially incomplete) list of blocks that are
         // missing.
-        let mut missing_block_hash = self
-            .ingest_block(logger, &eth_adapter, &latest_block.hash)
+        let (_, missing_block_hash) = self
+            .ingest_block(logger, &eth_adapter, &latest_block.hash, None)
             .await?;
 
         // Repeatedly fetch missing parent blocks, and ingest them.
@@ -163,10 +166,58 @@ impl PollingBlockIngestor {
         //   most block number N, then the missing parents in the next
         //   iteration will have at most block number N-1.
         // - Therefore, the loop will iterate at most ancestor_count times.
-        while let Some(hash) = missing_block_hash {
-            missing_block_hash = self.ingest_block(logger, &eth_adapter, &hash).await?;
+        //
+        // To save round trips, the blocks that are likely to be missing are
+        // fetched by number ahead of the loop. The loop itself stays serial.
+        let prefetch = missing_block_hash.as_ref().and_then(|_| {
+            self.prefetch_ancestors(logger, &eth_adapter, latest_block.number, head_number)
+        });
+        let mut ingester = ParentIngester {
+            ingestor: self,
+            logger,
+            eth_adapter: &eth_adapter,
+        };
+        walk_missing_parents(
+            missing_block_hash,
+            latest_block.number,
+            prefetch,
+            &mut ingester,
+        )
+        .await
+    }
+
+    /// Start fetching the ancestors of block `latest` that the chain store is
+    /// expected to be missing. Returns `None` if there is nothing to gain.
+    fn prefetch_ancestors(
+        &self,
+        logger: &Logger,
+        eth_adapter: &Arc<EthereumAdapter>,
+        latest: BlockNumber,
+        head: Option<BlockNumber>,
+    ) -> Option<AncestorPrefetch<EthereumBlock>> {
+        let concurrency = ENV_VARS.block_ingestor_ancestor_prefetch;
+        let numbers = ancestor_numbers(latest, head, self.ancestor_count);
+        if concurrency < 2 || numbers.clone().nth(1).is_none() {
+            return None;
         }
-        Ok(())
+
+        let adapter = eth_adapter.clone();
+        let fetch_logger = logger.clone();
+        Some(AncestorPrefetch::spawn(
+            logger.clone(),
+            numbers,
+            concurrency,
+            move |number| {
+                let adapter = adapter.clone();
+                let logger = fetch_logger.clone();
+                async move {
+                    let Some(block) = adapter.try_block_by_number(number).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(adapter.load_full_block(&logger, block).await?))
+                }
+            },
+        ))
     }
 
     async fn ingest_block(
@@ -174,15 +225,22 @@ impl PollingBlockIngestor {
         logger: &Logger,
         eth_adapter: &Arc<EthereumAdapter>,
         block_hash: &BlockHash,
-    ) -> Result<Option<BlockHash>, IngestorError> {
+        prefetched: Option<EthereumBlock>,
+    ) -> Result<(BlockNumber, Option<BlockHash>), IngestorError> {
         let block_hash = B256::from_slice(block_hash.as_slice());
 
         // Get the fully populated block
-        let block = eth_adapter
-            .block_by_hash(logger, block_hash)
-            .await?
-            .ok_or(IngestorError::BlockUnavailable(block_hash))?;
-        let ethereum_block = eth_adapter.load_full_block(logger, block).await?;
+        let ethereum_block = match prefetched {
+            Some(ethereum_block) => ethereum_block,
+            None => {
+                let block = eth_adapter
+                    .block_by_hash(logger, block_hash)
+                    .await?
+                    .ok_or(IngestorError::BlockUnavailable(block_hash))?;
+                eth_adapter.load_full_block(logger, block).await?
+            }
+        };
+        let number = ethereum_block.block.number_u64() as BlockNumber;
 
         // We need something that implements `Block` to store the block; the
         // store does not care whether the block is final or not
@@ -200,7 +258,7 @@ impl PollingBlockIngestor {
             .cheap_clone()
             .attempt_chain_head_update(self.ancestor_count)
             .await
-            .map(|missing| missing.map(|h256| h256.into()))
+            .map(|missing| (number, missing.map(|h256| h256.into())))
             .map_err(|e| {
                 error!(logger, "failed to update chain head");
                 IngestorError::Unknown(e)
@@ -234,6 +292,40 @@ impl PollingBlockIngestor {
             on_poll_failure(providers, current_provider, &self.logger).await;
         }
     }
+}
+
+struct ParentIngester<'a> {
+    ingestor: &'a PollingBlockIngestor,
+    logger: &'a Logger,
+    eth_adapter: &'a Arc<EthereumAdapter>,
+}
+
+#[async_trait]
+impl IngestBlock<EthereumBlock> for ParentIngester<'_> {
+    type Error = IngestorError;
+
+    async fn ingest(
+        &mut self,
+        hash: BlockHash,
+        prefetched: Option<EthereumBlock>,
+    ) -> Result<(BlockNumber, Option<BlockHash>), IngestorError> {
+        self.ingestor
+            .ingest_block(self.logger, self.eth_adapter, &hash, prefetched)
+            .await
+    }
+}
+
+/// The block numbers, highest first, of the ancestors of block `latest` that
+/// are expected to be missing: at most `ancestor_count` of them, and none at or
+/// below the current chain head.
+fn ancestor_numbers(
+    latest: BlockNumber,
+    head: Option<BlockNumber>,
+    ancestor_count: BlockNumber,
+) -> impl DoubleEndedIterator<Item = BlockNumber> + Clone + Send + 'static {
+    let oldest = latest.saturating_sub(ancestor_count).max(0);
+    let oldest = head.map_or(oldest, |head| oldest.max(head.saturating_add(1)));
+    (oldest..latest).rev()
 }
 
 /// Returns the currently-tracked provider from `providers`.
@@ -487,6 +579,17 @@ mod tests {
 
     fn discard_logger() -> Logger {
         Logger::root(Discard, o!())
+    }
+
+    #[test]
+    fn test_ancestor_numbers() {
+        let numbers =
+            |latest, head, count| ancestor_numbers(latest, head, count).collect::<Vec<_>>();
+        assert_eq!(numbers(10, None, 3), vec![9, 8, 7]);
+        assert_eq!(numbers(2, None, 250), vec![1, 0]);
+        assert_eq!(numbers(10, Some(7), 250), vec![9, 8]);
+        assert_eq!(numbers(10, Some(9), 250), Vec::<BlockNumber>::new());
+        assert_eq!(numbers(100, Some(7), 2), vec![99, 98]);
     }
 
     #[test]
