@@ -773,7 +773,15 @@ impl Block for BlockFinality {
                     block: block.clone(),
                     transaction_receipts: vec![],
                 };
-                json::to_value(eth_block)
+                let mut data = json::to_value(eth_block)?;
+                // Both stock and current Alloy readers default missing uncles
+                // to an empty list. Keep the separate sha3Uncles header intact.
+                if block.inner().uncles.is_empty()
+                    && let Some(fields) = data["block"].as_object_mut()
+                {
+                    fields.remove("uncles");
+                }
+                Ok(data)
             }
             BlockFinality::NonFinal(block) => json::to_value(&block.ethereum_block),
             BlockFinality::Ptr(_) => Ok(json::Value::Null),
@@ -1437,6 +1445,31 @@ mod tests {
 
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn final_cache_rows_round_trip_through_legacy_readers() {
+        for has_uncles in [false, true] {
+            let mut original = EthereumBlock::default();
+            let mut block = original.block.inner().clone();
+            block.header.number = 42;
+            if has_uncles {
+                block.uncles.push(block.header.hash);
+            }
+            original.block = Arc::new(LightEthereumBlock::new(block));
+            let old = json::to_value(&original).unwrap();
+            let new = BlockFinality::Final(original.block.clone()).data().unwrap();
+            assert_eq!(new["block"].get("uncles").is_some(), has_uncles);
+
+            // ancestor_block returns the wrapper on rollback, while blocks
+            // projects the inner block when rolling forward.
+            for row in [old.clone(), new] {
+                let ancestor: EthereumBlock = json::from_value(row.clone()).unwrap();
+                assert_eq!(json::to_value(ancestor).unwrap(), old);
+                let light: LightEthereumBlock = json::from_value(row["block"].clone()).unwrap();
+                assert_eq!(json::to_value(light).unwrap(), old["block"]);
+            }
+        }
+    }
 
     // Helper function to create test blocks
     fn create_test_block(number: BlockNumber, hash: &str) -> ExtendedBlockPtr {
