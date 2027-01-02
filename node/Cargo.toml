@@ -1,6 +1,6 @@
 [package]
 name = "graph-node"
-version.workspace = true
+version = "0.45.0-bloodrust.4"
 edition.workspace = true
 license.workspace = true
 default-run = "graph-node"

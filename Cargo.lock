@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "graph-node"
-version = "0.45.0"
+version = "0.45.0-bloodrust.4"
 dependencies = [
  "anyhow",
  "clap",

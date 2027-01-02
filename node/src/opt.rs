@@ -1,20 +1,13 @@
 use clap::Parser;
-use git_testament::{git_testament, render_testament};
-use lazy_static::lazy_static;
 
 use crate::config;
-
-git_testament!(TESTAMENT);
-lazy_static! {
-    static ref RENDERED_TESTAMENT: String = render_testament!(TESTAMENT);
-}
 
 #[derive(Clone, Debug, Parser)]
 #[clap(
     name = "graph-node",
     about = "Scalable queries for a decentralized future",
     author = "Graph Protocol, Inc.",
-    version = RENDERED_TESTAMENT.as_str()
+    version = concat!("v", env!("CARGO_PKG_VERSION"))
 )]
 pub struct Opt {
     #[clap(

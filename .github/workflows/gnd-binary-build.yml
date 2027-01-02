@@ -16,6 +16,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'graphprotocol/graph-node'
     name: Build gnd for ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -136,7 +137,7 @@ jobs:
   release:
     name: Create Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    if: github.repository == 'graphprotocol/graph-node' && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -173,7 +174,7 @@ jobs:
   publish-npm:
     name: Publish npm package for ${{ matrix.platform }}
     needs: release
-    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    if: github.repository == 'graphprotocol/graph-node' && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -287,7 +288,7 @@ jobs:
   publish-npm-wrapper:
     name: Publish @graphprotocol/gnd wrapper
     needs: publish-npm
-    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    if: github.repository == 'graphprotocol/graph-node' && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
