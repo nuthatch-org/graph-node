@@ -48,6 +48,13 @@ impl AscType for ArrayBuffer {
         }
     }
 
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        match self {
+            Self::ApiVersion0_0_4(a) => a.write_asc_bytes(out),
+            Self::ApiVersion0_0_5(a) => a.write_asc_bytes(out),
+        }
+    }
+
     fn from_asc_bytes(
         asc_obj: &[u8],
         api_version: &Version,
@@ -123,6 +130,13 @@ impl<T> AscType for TypedArray<T> {
         match self {
             Self::ApiVersion0_0_4(t) => t.to_asc_bytes(),
             Self::ApiVersion0_0_5(t) => t.to_asc_bytes(),
+        }
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        match self {
+            Self::ApiVersion0_0_4(t) => t.write_asc_bytes(out),
+            Self::ApiVersion0_0_5(t) => t.write_asc_bytes(out),
         }
     }
 
@@ -204,7 +218,11 @@ pub enum AscString {
 }
 
 impl AscString {
-    pub fn new(content: &[u16], api_version: &Version) -> Result<Self, DeterministicHostError> {
+    pub fn new(
+        content: impl Into<Box<[u16]>>,
+        api_version: &Version,
+    ) -> Result<Self, DeterministicHostError> {
+        let content = content.into();
         match api_version {
             version if version <= &API_VERSION_0_0_4 => {
                 Ok(Self::ApiVersion0_0_4(v0_0_4::AscString::new(content)?))
@@ -230,6 +248,13 @@ impl AscType for AscString {
         match self {
             Self::ApiVersion0_0_4(s) => s.to_asc_bytes(),
             Self::ApiVersion0_0_5(s) => s.to_asc_bytes(),
+        }
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        match self {
+            Self::ApiVersion0_0_4(s) => s.write_asc_bytes(out),
+            Self::ApiVersion0_0_5(s) => s.write_asc_bytes(out),
         }
     }
 
@@ -304,6 +329,13 @@ impl<T> AscType for Array<T> {
         match self {
             Self::ApiVersion0_0_4(a) => a.to_asc_bytes(),
             Self::ApiVersion0_0_5(a) => a.to_asc_bytes(),
+        }
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        match self {
+            Self::ApiVersion0_0_4(a) => a.write_asc_bytes(out),
+            Self::ApiVersion0_0_5(a) => a.write_asc_bytes(out),
         }
     }
 
@@ -420,6 +452,11 @@ pub struct EnumPayload(pub u64);
 impl AscType for EnumPayload {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
         self.0.to_asc_bytes()
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        Ok(())
     }
 
     fn from_asc_bytes(

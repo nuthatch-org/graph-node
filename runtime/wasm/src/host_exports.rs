@@ -381,12 +381,12 @@ impl HostExports {
     pub(crate) async fn store_get(
         &self,
         state: &mut BlockState,
-        entity_type: String,
-        entity_id: String,
+        entity_type: &str,
+        entity_id: &str,
         gas: &GasCounter,
         scope: GetScope,
     ) -> Result<Option<Arc<Entity>>, anyhow::Error> {
-        let entity_type = state.entity_cache.schema.entity_type(&entity_type)?;
+        let entity_type = state.entity_cache.schema.entity_type(entity_type)?;
         Self::expect_object_type(&entity_type, "get")?;
 
         let store_key = entity_type.parse_key_in(entity_id, self.data_source.causality_region)?;
@@ -1376,7 +1376,7 @@ pub mod test_support {
             gas: &GasCounter,
         ) -> Result<Option<Arc<Entity>>, anyhow::Error> {
             self.host_exports
-                .store_get(state, entity_type, entity_id, gas, GetScope::Store)
+                .store_get(state, &entity_type, &entity_id, gas, GetScope::Store)
                 .await
         }
     }

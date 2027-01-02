@@ -1,0 +1,13 @@
+localnet | QmcfT7tiWSvusHyhGkET6wGmQvikhZrwk7cubxDkNjdkzQ | blocks 1..501
+                       STOCK   BLOODRUST
+Observed head            501         501
+Wall seconds           19.99       15.33
+CPU seconds            16.49       10.63
+Blocks/s               25.06       32.69
+Peak RSS KiB           95672      103300
+Block | Stock PoI | Bloodrust PoI | Result
+126 | 0xe67d2f261584533521d3ec49ae71e5a6a068f1d41f77b3179c1ee2050a3c5c2d | 0xe67d2f261584533521d3ec49ae71e5a6a068f1d41f77b3179c1ee2050a3c5c2d | MATCH
+251 | 0x0b2745bc1a730e7149f7f920b1dc052a026dafbc94817e1e96711a86ef99813b | 0x0b2745bc1a730e7149f7f920b1dc052a026dafbc94817e1e96711a86ef99813b | MATCH
+376 | 0xd9603d87d70e8f23c17dbb56f3de3616e63ede77e834004fa0c4c4d13ab45e33 | 0xd9603d87d70e8f23c17dbb56f3de3616e63ede77e834004fa0c4c4d13ab45e33 | MATCH
+501 | 0x5b342332f08673955d89b26bee797135663f1ea34d7f44a38b8eab058735bde6 | 0x5b342332f08673955d89b26bee797135663f1ea34d7f44a38b8eab058735bde6 | MATCH
+4/4 MATCH

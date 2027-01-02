@@ -6,5 +6,6 @@ pub mod postgres {
     pub mod relational_bytes;
     pub mod store;
     pub mod subgraph;
+    pub mod upstream_schema;
     pub mod writable;
 }

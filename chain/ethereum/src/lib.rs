@@ -1,4 +1,5 @@
 mod adapter;
+mod ancestor_prefetch;
 mod buffered_call_cache;
 mod call_helper;
 mod capabilities;

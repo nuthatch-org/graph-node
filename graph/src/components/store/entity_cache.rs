@@ -86,18 +86,15 @@ enum EntityOp {
 
 impl EntityOp {
     fn apply_to<E: Borrow<Entity>>(
-        self,
+        &self,
         entity: &Option<E>,
     ) -> Result<Option<Entity>, InternError> {
         use EntityOp::*;
         match (self, entity) {
             (Remove, _) => Ok(None),
-            (Overwrite(new), _) | (Update(new), None) => Ok(Some(new)),
-            (Update(updates), Some(entity)) => {
-                let mut e = entity.borrow().clone();
-                e.merge_remove_null_fields(updates)?;
-                Ok(Some(e))
-            }
+            (Overwrite(new), _) => Ok(Some(new.clone())),
+            (Update(updates), None) => Ok(Some(updates.clone())),
+            (Update(updates), Some(entity)) => Ok(Some(entity.borrow().apply_update(updates)?)),
         }
     }
 
@@ -263,13 +260,13 @@ impl EntityCache {
             GetScope::InBlock => true,
         });
 
-        if let Some(op) = self.updates.get(key).cloned() {
+        if let Some(op) = self.updates.get(key) {
             entity = op
                 .apply_to(&entity)
                 .map_err(|e| key.unknown_attribute(e))?
                 .map(Arc::new);
         }
-        if let Some(op) = self.handler_updates.get(key).cloned() {
+        if let Some(op) = self.handler_updates.get(key) {
             entity = op
                 .apply_to(&entity)
                 .map_err(|e| key.unknown_attribute(e))?
@@ -321,10 +318,10 @@ impl EntityCache {
             // store baseline, then self.updates, then self.handler_updates.
             // Each layer's op may mutate, replace, or remove the entity.
             let mut entity: Option<Entity> = stored.get(key).cloned();
-            if let Some(op) = self.updates.get(key).cloned() {
+            if let Some(op) = self.updates.get(key) {
                 entity = op.apply_to(&entity).map_err(|e| key.unknown_attribute(e))?;
             }
-            if let Some(op) = self.handler_updates.get(key).cloned() {
+            if let Some(op) = self.handler_updates.get(key) {
                 entity = op.apply_to(&entity).map_err(|e| key.unknown_attribute(e))?;
             }
 

@@ -45,6 +45,9 @@ those.
   The maximum number of concurrent requests made against Ethereum for
   requesting transaction receipts during block ingestion.
   Defaults to 1,000.
+- `GRAPH_ETHEREUM_BLOCK_INGESTOR_ANCESTOR_PREFETCH`: How many missing ancestor
+  blocks the block ingestor fetches concurrently. Blocks are still stored one at
+  a time and in the same order. Set to 0 or 1 to disable. Defaults to 4.
 - `GRAPH_ETHEREUM_FETCH_TXN_RECEIPTS_IN_BATCHES`: Set to `true` to
   disable fetching receipts from the Ethereum node concurrently during
   block ingestion. This will use fewer, batched requests. This is always set to `true`
@@ -322,6 +325,22 @@ those.
   Disabling the store call cache may significantly impact performance; the actual impact depends on
   the average execution time of an `eth_call` compared to the cost of a database lookup for a cached result.
   (default: false)
+- `GRAPH_STORE_LZ4_TOAST`: Set to `true` to use lz4 TOAST compression for the
+  `data` column of chain block tables (including `public.ethereum_blocks`) and
+  for variable length columns of entity tables. Requires PostgreSQL 14 or later
+  built with lz4 support, otherwise startup or table creation fails. Only
+  tables created while it is set are affected, apart from
+  `public.ethereum_blocks`, which is altered on startup. Existing values are not
+  rewritten. Unsetting it does not revert columns that already use lz4; to
+  revert one, run `alter table <table> alter column <column> set compression
+  default`. (default: false)
+
+  Earlier unreleased bloodrust builds enabled this unconditionally through the
+  migration `2026-12-29-120000_blocks_toast_lz4`, which has been removed. A
+  database that applied it still starts: the leftover row in
+  `__diesel_schema_migrations` is ignored, and columns that use lz4 keep it
+  until reverted as above. The data stays readable by upstream graph-node on the
+  same PostgreSQL server.
 
 ## Log Store Configuration
 
