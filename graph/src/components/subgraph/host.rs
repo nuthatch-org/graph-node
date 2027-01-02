@@ -1,5 +1,6 @@
 use std::cmp::PartialEq;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::Error;
@@ -96,7 +97,14 @@ pub trait RuntimeHost<C: Blockchain>: Send + Sync + 'static {
     fn host_metrics(&self) -> Arc<HostMetrics>;
 }
 
+#[derive(Default)]
+struct HostTimings {
+    store_read_ns: AtomicU64,
+    eth_call_ns: AtomicU64,
+}
+
 pub struct HostMetrics {
+    timings: OnceLock<HostTimings>,
     handler_execution_time: Box<HistogramVec>,
     host_fn_execution_time: Box<HistogramVec>,
     eth_call_execution_time: Box<HistogramVec>,
@@ -140,12 +148,22 @@ impl HostMetrics {
             )
             .expect("failed to create `deployment_host_fn_execution_time` histogram");
         Self {
+            timings: OnceLock::new(),
             handler_execution_time,
             host_fn_execution_time,
             stopwatch,
             gas_metrics,
             eth_call_execution_time,
         }
+    }
+
+    /// Drain deployment-local store.get and eth_call durations at handler boundaries.
+    pub fn take_host_timings(&self) -> (std::time::Duration, std::time::Duration) {
+        let timings = self.timings.get_or_init(HostTimings::default);
+        (
+            std::time::Duration::from_nanos(timings.store_read_ns.swap(0, Ordering::Relaxed)),
+            std::time::Duration::from_nanos(timings.eth_call_ns.swap(0, Ordering::Relaxed)),
+        )
     }
 
     pub fn observe_handler_execution_time(&self, duration: f64, handler: &str) {
@@ -155,6 +173,13 @@ impl HostMetrics {
     }
 
     pub fn observe_host_fn_execution_time(&self, duration: f64, fn_name: &str) {
+        if fn_name == "store_get"
+            && let Some(timings) = self.timings.get()
+        {
+            timings
+                .store_read_ns
+                .fetch_add((duration * 1e9) as u64, Ordering::Relaxed);
+        }
         self.host_fn_execution_time
             .with_label_values(&[fn_name][..])
             .observe(duration);
@@ -166,6 +191,11 @@ impl HostMetrics {
         contract_name: &str,
         method: &str,
     ) {
+        if let Some(timings) = self.timings.get() {
+            timings
+                .eth_call_ns
+                .fetch_add((duration * 1e9) as u64, Ordering::Relaxed);
+        }
         self.eth_call_execution_time
             .with_label_values(&[contract_name, method][..])
             .observe(duration);

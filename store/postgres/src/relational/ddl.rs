@@ -79,10 +79,12 @@ impl Table {
         } else {
             BLOCK_RANGE_COLUMN
         };
+        let causality_region = self.has_causality_region.then_some(CAUSALITY_REGION_COLUMN);
         let data_cols = self.columns.iter().map(|col| col.name.as_str());
         iter::once(VID_COLUMN)
-            .chain(data_cols)
             .chain(iter::once(block_column))
+            .chain(causality_region)
+            .chain(data_cols)
     }
 
     // Changes to this function require changing `column_names`, too
@@ -105,7 +107,7 @@ impl Table {
                     writeln!(cols, ",")?;
                     write!(cols, "        ")?;
                 }
-                column.as_ddl(&mut cols)?;
+                column.as_ddl(&mut cols, ENV_VARS.store.lz4_toast)?;
                 first = false;
             }
 
@@ -469,10 +471,23 @@ impl Column {
     ///
     /// See the unit tests at the end of this file for the actual DDL that
     /// gets generated
-    fn as_ddl(&self, out: &mut String) -> fmt::Result {
+    pub(crate) fn as_ddl(&self, out: &mut String, lz4: bool) -> fmt::Result {
         write!(out, "{:20} {}", self.name.quoted(), self.sql_type())?;
         if self.is_list() {
             write!(out, "[]")?;
+        }
+        if lz4
+            && (self.is_list()
+                || matches!(
+                    self.column_type,
+                    ColumnType::BigDecimal
+                        | ColumnType::BigInt
+                        | ColumnType::Bytes
+                        | ColumnType::String
+                        | ColumnType::TSVector(_)
+                ))
+        {
+            write!(out, " compression lz4")?;
         }
         if self.is_primary_key() || !self.is_nullable() {
             write!(out, " not null")?;

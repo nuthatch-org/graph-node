@@ -73,6 +73,13 @@ pub struct EnvVars {
     /// `GRAPH_ETHEREUM_BLOCK_INGESTOR_MAX_CONCURRENT_JSON_RPC_CALLS_FOR_TXN_RECEIPTS`.
     /// The default value is 1000.
     pub block_ingestor_max_concurrent_json_rpc_calls: usize,
+    /// How many ancestor blocks the block ingestor fetches concurrently when
+    /// it is behind the chain head. A value of 0 or 1 disables prefetching.
+    ///
+    /// Set by the environment variable
+    /// `GRAPH_ETHEREUM_BLOCK_INGESTOR_ANCESTOR_PREFETCH`. The default value
+    /// is 4.
+    pub block_ingestor_ancestor_prefetch: usize,
     /// Set by the flag `GRAPH_ETHEREUM_FETCH_TXN_RECEIPTS_IN_BATCHES`. Enabled
     /// by default on macOS (to avoid DNS issues) and disabled by default on all
     /// other systems.
@@ -147,6 +154,7 @@ impl From<Inner> for EnvVars {
             request_retries: x.request_retries,
             block_ingestor_max_concurrent_json_rpc_calls: x
                 .block_ingestor_max_concurrent_json_rpc_calls,
+            block_ingestor_ancestor_prefetch: x.block_ingestor_ancestor_prefetch,
             fetch_receipts_in_batches: x
                 .fetch_receipts_in_batches
                 .map(|b| b.0)
@@ -201,6 +209,11 @@ struct Inner {
         default = "1000"
     )]
     block_ingestor_max_concurrent_json_rpc_calls: usize,
+    #[envconfig(
+        from = "GRAPH_ETHEREUM_BLOCK_INGESTOR_ANCESTOR_PREFETCH",
+        default = "4"
+    )]
+    block_ingestor_ancestor_prefetch: usize,
     #[envconfig(from = "GRAPH_ETHEREUM_FETCH_TXN_RECEIPTS_IN_BATCHES")]
     fetch_receipts_in_batches: Option<EnvVarBoolean>,
     #[envconfig(from = "GRAPH_ETHEREUM_CLEANUP_BLOCKS", default = "false")]

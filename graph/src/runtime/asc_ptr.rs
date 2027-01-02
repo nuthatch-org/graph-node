@@ -3,7 +3,7 @@ use crate::data::subgraph::API_VERSION_0_0_4;
 use super::gas::GasCounter;
 use super::{DeterministicHostError, HostExportError, padding_to_16};
 
-use super::{AscHeap, AscIndexId, AscType, IndexForAscTypeId};
+use super::{AscHeap, AscIndexId, AscType, HEADER_SIZE, IndexForAscTypeId};
 use semver::Version;
 use std::fmt;
 use std::marker::PhantomData;
@@ -94,30 +94,33 @@ impl<C: AscType> AscPtr<C> {
     {
         match heap.api_version() {
             version if version <= &API_VERSION_0_0_4 => {
-                let heap_ptr = heap.raw_new(&asc_obj.to_asc_bytes()?, gas).await?;
+                let mut bytes = Vec::new();
+                asc_obj.write_asc_bytes(&mut bytes)?;
+                let heap_ptr = heap.raw_new(&bytes, gas).await?;
                 Ok(AscPtr::new(heap_ptr))
             }
             _ => {
-                let mut bytes = asc_obj.to_asc_bytes()?;
+                let mut bytes = Vec::new();
+                bytes.resize(HEADER_SIZE, 0);
+                asc_obj.write_asc_bytes(&mut bytes)?;
+                let payload_len = bytes.len() - HEADER_SIZE;
 
-                let aligned_len = padding_to_16(bytes.len());
                 // Since AssemblyScript keeps all allocated objects with a 16 byte alignment,
                 // we need to do the same when we allocate ourselves.
-                bytes.extend(std::iter::repeat_n(0, aligned_len));
+                let aligned_len = padding_to_16(payload_len);
+                bytes.resize(bytes.len() + aligned_len, 0);
+                let content_len = asc_obj.content_len(&bytes[HEADER_SIZE..]);
+                let full_length = bytes.len() - HEADER_SIZE;
 
-                let header = Self::generate_header(
-                    heap,
-                    C::INDEX_ASC_TYPE_ID,
-                    asc_obj.content_len(&bytes),
-                    bytes.len(),
-                )
-                .await?;
-                let header_len = header.len() as u32;
+                let header =
+                    Self::generate_header(heap, C::INDEX_ASC_TYPE_ID, content_len, full_length)
+                        .await?;
+                bytes[..HEADER_SIZE].copy_from_slice(&header);
 
-                let heap_ptr = heap.raw_new(&[header, bytes].concat(), gas).await?;
+                let heap_ptr = heap.raw_new(&bytes, gas).await?;
 
                 // Use header length as offset. so the AscPtr points directly at the content.
-                Ok(AscPtr::new(heap_ptr + header_len))
+                Ok(AscPtr::new(heap_ptr + HEADER_SIZE as u32))
             }
         }
     }
@@ -147,24 +150,15 @@ impl<C: AscType> AscPtr<C> {
         type_id_index: IndexForAscTypeId,
         content_length: usize,
         full_length: usize,
-    ) -> Result<Vec<u8>, HostExportError> {
-        let mut header: Vec<u8> = Vec::with_capacity(20);
-
-        let gc_info: [u8; 4] = (0u32).to_le_bytes();
-        let gc_info2: [u8; 4] = (0u32).to_le_bytes();
+    ) -> Result<[u8; HEADER_SIZE], HostExportError> {
         let asc_type_id = heap.asc_type_id(type_id_index).await?;
-        let rt_id: [u8; 4] = asc_type_id.to_le_bytes();
-        let rt_size: [u8; 4] = (content_length as u32).to_le_bytes();
+        let mut header = [0u8; HEADER_SIZE];
 
-        let mm_info: [u8; 4] =
-            ((gc_info.len() + gc_info2.len() + rt_id.len() + rt_size.len() + full_length) as u32)
-                .to_le_bytes();
-
-        header.extend(mm_info);
-        header.extend(gc_info);
-        header.extend(gc_info2);
-        header.extend(rt_id);
-        header.extend(rt_size);
+        // mm_info: size of gc_info, gc_info2, rt_id, rt_size, and payload.
+        header[0..4].copy_from_slice(&((16 + full_length) as u32).to_le_bytes());
+        // gc_info and gc_info2 stay zero.
+        header[12..16].copy_from_slice(&asc_type_id.to_le_bytes());
+        header[16..20].copy_from_slice(&(content_length as u32).to_le_bytes());
 
         Ok(header)
     }
@@ -239,6 +233,19 @@ impl<C> From<u32> for AscPtr<C> {
 impl<T> AscType for AscPtr<T> {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
         self.0.to_asc_bytes()
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        Ok(())
+    }
+
+    fn slice_to_asc_bytes(values: &[Self]) -> Result<Vec<u8>, DeterministicHostError> {
+        let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<u32>());
+        for value in values {
+            bytes.extend_from_slice(&value.0.to_le_bytes());
+        }
+        Ok(bytes)
     }
 
     fn from_asc_bytes(

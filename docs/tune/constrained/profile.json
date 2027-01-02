@@ -1,0 +1,63 @@
+{
+  "deployments": [
+    {
+      "entity_count": 7,
+      "eth_call_share": 0.0,
+      "files": 0,
+      "handlers": {
+        "blockHandlers": 0,
+        "callHandlers": 0,
+        "eventHandlers": 2
+      },
+      "ipfs_links": 3,
+      "ipfs_sources": 0,
+      "manifest_available": true,
+      "share_source": "single deployment RPC requests including ingestion",
+      "subgraph": "QmZt322er3sAga3mqrdSodppQLspHuqytwQBYvENt2Jd8H",
+      "writes_per_second": 0.0
+    }
+  ],
+  "host": {
+    "cpu_quota": 4.0,
+    "disks": [
+      {
+        "name": "nvme0n1",
+        "rota": false,
+        "tran": "nvme",
+        "type": "disk"
+      }
+    ],
+    "logical": 32,
+    "memory_max_bytes": 8589934592,
+    "memory_mb": 8192,
+    "model": "13th Gen Intel(R) Core(TM) i9-13980HX",
+    "nvme": true,
+    "physical_cores": 24,
+    "ram_mb": 63967,
+    "threads": 4,
+    "vm_profile": true
+  },
+  "native_marker": false,
+  "postgres": {
+    "checkpoint_completion_target": "0.9",
+    "checkpoint_timeout": "5min",
+    "effective_io_concurrency": "1",
+    "max_connections": "200",
+    "max_wal_size": "1GB",
+    "server_version": "17.12 (Debian 17.12-0+deb13u1)",
+    "shared_buffers": "128MB",
+    "wal_level": "replica",
+    "work_mem": "4MB"
+  },
+  "rpc": {
+    "latency_ms": 100.5,
+    "load": [
+      10.5830078125,
+      6.71826171875,
+      5.75830078125
+    ],
+    "quota": "unknown",
+    "samples": 2,
+    "status": "ok"
+  }
+}

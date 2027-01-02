@@ -121,14 +121,22 @@ where
     F: FnOnce(Arc<DieselSubgraphStore>, DeploymentLocator) -> R + Send + 'static,
     R: std::future::Future<Output = Result<(), StoreError>> + Send + 'static,
 {
-    run_test_sequentially(|store| async move {
+    run_test_with_file_entities(false, test)
+}
+
+fn run_test_with_file_entities<R, F>(file_entities: bool, test: F)
+where
+    F: FnOnce(Arc<DieselSubgraphStore>, DeploymentLocator) -> R + Send + 'static,
+    R: std::future::Future<Output = Result<(), StoreError>> + Send + 'static,
+{
+    run_test_sequentially(move |store| async move {
         let store = store.subgraph_store();
 
         // Reset state before starting
         remove_subgraphs().await;
 
         // Seed database with test data
-        let deployment = insert_test_data(store.clone()).await;
+        let deployment = insert_test_data(store.clone(), file_entities).await;
 
         flush(&deployment).await.unwrap();
 
@@ -152,7 +160,10 @@ where
 ///
 /// Inserts data in test blocks 1, 2, and 3, leaving test blocks 3A, 4, and 4A for the tests to
 /// use.
-async fn insert_test_data(store: Arc<DieselSubgraphStore>) -> DeploymentLocator {
+async fn insert_test_data(
+    store: Arc<DieselSubgraphStore>,
+    file_entities: bool,
+) -> DeploymentLocator {
     let manifest = SubgraphManifest::<graph_chain_ethereum::Chain> {
         id: TEST_SUBGRAPH_ID.clone(),
         spec_version: Version::new(1, 3, 0),
@@ -171,7 +182,14 @@ async fn insert_test_data(store: Arc<DieselSubgraphStore>) -> DeploymentLocator 
     let mut yaml = serde_yaml::Mapping::new();
     yaml.insert("dataSources".into(), Vec::<serde_yaml::Value>::new().into());
     let yaml = serde_yaml::to_string(&yaml).unwrap();
-    let deployment = DeploymentCreate::new(yaml, &manifest, None);
+    let mut deployment = DeploymentCreate::new(yaml, &manifest, None);
+    if file_entities {
+        deployment = deployment.entities_with_causality_region(
+            [TEST_SUBGRAPH_SCHEMA.entity_type(USER).unwrap()]
+                .into_iter()
+                .collect(),
+        );
+    }
     let name = SubgraphName::new("test/graft").unwrap();
     let node_id = NodeId::new("test").unwrap();
     let deployment = store
@@ -1047,4 +1065,82 @@ fn late_build_rebuilds_invalid_index() {
         assert!(index_is_valid(&src, "attr_0_3_user_email").await);
         Ok(())
     })
+}
+
+#[test]
+fn prune_file_entities_by_rebuild() {
+    struct Progress;
+    impl PruneReporter for Progress {}
+
+    run_test_with_file_entities(true, |store, src| async move {
+        // File data source templates mark their entity types with a causality region.
+        for (block, vid) in [(3, 10), (4, 11), (6, 12)] {
+            let mut op = create_test_entity(
+                "file",
+                USER,
+                "File",
+                "file@example.com",
+                block as i32,
+                1.0,
+                false,
+                None,
+                vid,
+            );
+            match &mut op {
+                EntityOperation::Set { key, .. } => key.causality_region = 7.into(),
+                EntityOperation::Remove { .. } => unreachable!(),
+            }
+            transact_and_wait(&store, &src, BLOCKS[block].clone(), vec![op]).await?;
+        }
+        transact_and_wait(&store, &src, BLOCKS[7].clone(), vec![]).await?;
+        let mut req = PruneRequest::new(&src, 4, 1, 0, 7)?;
+        req.rebuild_threshold = 0.0;
+        req.delete_threshold = 0.0;
+        store.prune(Box::new(Progress), &src, req).await?;
+        // Prune errors are persisted even when the call itself returns success.
+        let viewer = store.prune_viewer(&src).await?;
+        let (state, tables) = viewer.state(1).await?.expect("prune run exists");
+        assert_eq!(state.error, None);
+        assert!(!tables.is_empty());
+        use diesel_async::RunQueryDsl;
+        #[derive(diesel::QueryableByName, Debug, PartialEq)]
+        struct Version {
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            causality_region: i32,
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            start: i32,
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+            end: Option<i32>,
+        }
+        let mut conn = PRIMARY_POOL.get().await.unwrap();
+        let versions = diesel::sql_query(format!(
+            "select causality_region, lower(block_range) as start, upper(block_range) as end \
+             from \"sgd{}\".\"user\" where id = 'file' order by lower(block_range)",
+            src.id
+        ))
+        .load::<Version>(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            versions,
+            vec![
+                Version {
+                    causality_region: 7,
+                    start: 3,
+                    end: Some(4)
+                },
+                Version {
+                    causality_region: 7,
+                    start: 4,
+                    end: Some(6)
+                },
+                Version {
+                    causality_region: 7,
+                    start: 6,
+                    end: None
+                },
+            ]
+        );
+        Ok(())
+    });
 }

@@ -48,6 +48,22 @@ pub trait AscType: Sized {
     /// bytes that is precisely the memory layout of a corresponding Asc instance.
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError>;
 
+    /// Write the same bytes as `to_asc_bytes` into `out`, avoiding an intermediate
+    /// `Vec` allocation when possible.
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        out.extend_from_slice(&self.to_asc_bytes()?);
+        Ok(())
+    }
+
+    /// Serialize consecutive array elements without inter-element padding.
+    fn slice_to_asc_bytes(values: &[Self]) -> Result<Vec<u8>, DeterministicHostError> {
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_asc_bytes()?);
+        }
+        Ok(bytes)
+    }
+
     /// The Rust representation of an Asc object as layed out in Asc memory.
     fn from_asc_bytes(
         asc_obj: &[u8],
@@ -76,6 +92,10 @@ impl<T> AscType for std::marker::PhantomData<T> {
         Ok(vec![])
     }
 
+    fn write_asc_bytes(&self, _out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        Ok(())
+    }
+
     fn from_asc_bytes(
         asc_obj: &[u8],
         _api_version: &Version,
@@ -94,6 +114,15 @@ pub trait AscValue: AscType + Copy + Default {}
 impl AscType for bool {
     fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
         Ok(vec![*self as u8])
+    }
+
+    fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+        out.push(*self as u8);
+        Ok(())
+    }
+
+    fn slice_to_asc_bytes(values: &[Self]) -> Result<Vec<u8>, DeterministicHostError> {
+        Ok(values.iter().map(|value| *value as u8).collect())
     }
 
     fn from_asc_bytes(
@@ -120,6 +149,19 @@ macro_rules! impl_asc_type {
             impl AscType for $T {
                 fn to_asc_bytes(&self) -> Result<Vec<u8>, DeterministicHostError> {
                     Ok(self.to_le_bytes().to_vec())
+                }
+
+                fn write_asc_bytes(&self, out: &mut Vec<u8>) -> Result<(), DeterministicHostError> {
+                    out.extend_from_slice(&self.to_le_bytes());
+                    Ok(())
+                }
+
+                fn slice_to_asc_bytes(values: &[Self]) -> Result<Vec<u8>, DeterministicHostError> {
+                    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+                    for value in values {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    Ok(bytes)
                 }
 
                 fn from_asc_bytes(asc_obj: &[u8], _api_version: &Version) -> Result<Self, DeterministicHostError> {
