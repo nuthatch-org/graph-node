@@ -167,6 +167,25 @@ fn genesis_plus_two() {
 }
 
 #[test]
+fn repeated_block_does_not_stall_chain_head() {
+    run_test_async(
+        vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_ONE, &*BLOCK_TWO],
+        |store, _, _| async move {
+            let hashes = store.block_hashes_by_block_number(1).await.unwrap();
+            assert_eq!(hashes.len(), 1);
+            let missing = store
+                .clone()
+                .attempt_chain_head_update(ANCESTOR_COUNT)
+                .await
+                .unwrap();
+            assert!(missing.is_empty());
+            let head = store.chain_head_ptr().await.unwrap().unwrap();
+            assert_eq!(head.hash_hex(), BLOCK_TWO.hash);
+        },
+    );
+}
+
+#[test]
 fn genesis_plus_one_with_sibling() {
     // Two valid blocks at the same height should give an error, but
     // we currently get one of them at random
