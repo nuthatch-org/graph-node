@@ -43,6 +43,13 @@ use std::iter::FromIterator;
 use std::sync::Arc;
 use std::time::Duration;
 
+async fn bounded_block_cache_lookup<T>(lookup: impl Future<Output = T>) -> Option<T> {
+    // Leave time for RPC before the index-node resolver's ten-second deadline.
+    tokio::time::timeout(Duration::from_secs(1), lookup)
+        .await
+        .ok()
+}
+
 use crate::codec::HeaderOnlyBlock;
 use crate::data_source::DataSourceTemplate;
 use crate::data_source::UnresolvedDataSourceTemplate;
@@ -582,12 +589,14 @@ impl Blockchain for Chain {
                 .await
                 .map_err(IngestorError::Unknown),
             ChainClient::Rpc(adapters) => {
-                let cached = self
-                    .chain_store
-                    .cheap_clone()
-                    .block_ptrs_by_numbers(vec![number])
-                    .await
-                    .unwrap_or_default();
+                let cached = bounded_block_cache_lookup(
+                    self.chain_store
+                        .cheap_clone()
+                        .block_ptrs_by_numbers(vec![number]),
+                )
+                .await
+                .and_then(Result::ok)
+                .unwrap_or_default();
                 if let Some(ptrs) = cached.get(&number)
                     && ptrs.len() == 1
                 {
@@ -1437,6 +1446,28 @@ mod tests {
 
     use super::*;
     use std::sync::Arc;
+
+    #[graph::test]
+    async fn exhausted_indexing_permits_fall_through_to_rpc() {
+        let semaphore = tokio::sync::Semaphore::new(1);
+        let _held = semaphore.acquire().await.unwrap();
+        let rpc_called = std::sync::atomic::AtomicBool::new(false);
+        let resolved = tokio::time::timeout(Duration::from_secs(10), async {
+            let cached = bounded_block_cache_lookup(async {
+                let _permit = semaphore.acquire().await.unwrap();
+                7
+            })
+            .await;
+            cached.unwrap_or_else(|| {
+                rpc_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                42
+            })
+        })
+        .await
+        .ok();
+        assert_eq!(resolved, Some(42), "resolver returned null");
+        assert!(rpc_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     // Helper function to create test blocks
     fn create_test_block(number: BlockNumber, hash: &str) -> ExtendedBlockPtr {
