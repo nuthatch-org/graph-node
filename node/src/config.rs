@@ -791,6 +791,11 @@ fn default_blockchain_kind() -> BlockchainKind {
 
 impl Chain {
     fn validate(&mut self) -> Result<()> {
+        #[cfg(not(feature = "near"))]
+        if self.protocol == BlockchainKind::Near {
+            return Err(anyhow!("NEAR support is disabled"));
+        }
+
         let mut labels = self.providers.iter().map(|p| &p.label).collect_vec();
         labels.sort();
         labels.dedup();
@@ -1587,7 +1592,7 @@ mod tests {
 
     #[test]
     fn it_works_on_chain_with_protocol() {
-        let actual = toml::from_str(
+        let mut actual: Chain = toml::from_str(
             r#"
             shard = "primary"
             protocol = "near"
@@ -1605,6 +1610,14 @@ mod tests {
                 settings: ChainSettings::default(),
             },
             actual
+        );
+
+        #[cfg(feature = "near")]
+        actual.validate().unwrap();
+        #[cfg(not(feature = "near"))]
+        assert_eq!(
+            actual.validate().unwrap_err().to_string(),
+            "NEAR support is disabled"
         );
     }
 

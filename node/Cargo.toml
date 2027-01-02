@@ -13,6 +13,11 @@ path = "src/main.rs"
 name = "graphman"
 path = "src/bin/manager.rs"
 
+[features]
+# Build Ethereum only with cargo build -p graph-node --bin graph-node --no-default-features.
+default = ["near"]
+near = ["dep:graph-chain-near", "graph-core/near", "graph-server-index-node/near"]
+
 [dependencies]
 anyhow = { workspace = true }
 env_logger = { workspace = true }
@@ -22,12 +27,12 @@ itertools = { workspace = true }
 lazy_static = { workspace = true }
 url = { workspace = true }
 graph = { path = "../graph" }
-graph-core = { path = "../core" }
+graph-core = { default-features = false, path = "../core" }
 graph-chain-ethereum = { path = "../chain/ethereum" }
-graph-chain-near = { path = "../chain/near" }
+graph-chain-near = { optional = true, path = "../chain/near" }
 graph-graphql = { path = "../graphql" }
 graph-server-http = { path = "../server/http" }
-graph-server-index-node = { path = "../server/index-node" }
+graph-server-index-node = { default-features = false, path = "../server/index-node" }
 graph-server-json-rpc = { path = "../server/json-rpc" }
 graph-server-metrics = { path = "../server/metrics" }
 graph-store-postgres = { path = "../store/postgres" }
