@@ -144,7 +144,7 @@ mod data {
         update,
     };
     use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
-    use graph::blockchain::{Block, BlockHash};
+    use graph::blockchain::BlockHash;
     use graph::data::store::scalar::Bytes;
     use graph::env::ENV_VARS;
     use graph::internal_error;
@@ -165,7 +165,7 @@ mod data {
 
     use crate::transaction_receipt::RawTransactionReceipt;
 
-    use super::JsonBlock;
+    use super::{BlockUpsert, JsonBlock};
 
     pub(crate) const ETHEREUM_BLOCKS_TABLE_NAME: &str = "public.ethereum_blocks";
 
@@ -576,7 +576,7 @@ mod data {
             &self,
             conn: &mut AsyncPgConnection,
             chain: &str,
-            block: &dyn Block,
+            block: BlockUpsert,
             overwrite: bool,
         ) -> Result<(), StoreError> {
             // Hash indicating 'no parent'. It seems to be customary at
@@ -585,10 +585,10 @@ mod data {
             const NO_PARENT: &str =
                 "0000000000000000000000000000000000000000000000000000000000000000";
 
-            let number = block.number() as i64;
-            let data = block.data().expect("Failed to serialize block");
-            let hash = block.hash();
-            let parent_hash = block.parent_hash().unwrap_or_else(|| {
+            let number = block.ptr.number as i64;
+            let hash = block.ptr.hash;
+            let data = &block.data;
+            let parent_hash = block.parent_hash.unwrap_or_else(|| {
                 BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
             });
 
@@ -2816,7 +2816,7 @@ impl ChainHeadStore for ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
             self.storage
-                .upsert_block(conn, &self.chain, block.as_ref(), true)
+                .upsert_block(conn, &self.chain, BlockUpsert::new(block.as_ref()), true)
                 .await?;
 
             update(n::table.filter(n::name.eq(&self.chain)))
@@ -2835,6 +2835,69 @@ impl ChainHeadStore for ChainStore {
     }
 }
 
+struct BlockUpsert {
+    ptr: BlockPtr,
+    parent_hash: Option<BlockHash>,
+    data: json::Value,
+}
+
+impl BlockUpsert {
+    fn new(block: &dyn Block) -> Self {
+        Self {
+            ptr: block.ptr(),
+            parent_hash: block.parent_hash(),
+            data: block.data().expect("Failed to serialize block"),
+        }
+    }
+
+    fn for_cache(&self) -> Option<JsonBlock> {
+        // Cache decoding patches transactions and receipts in place. Keep the
+        // original value intact for the Postgres JSONB bind.
+        Some(JsonBlock::new(
+            self.ptr.clone(),
+            self.parent_hash.clone()?,
+            Some(self.data.clone()),
+        ))
+    }
+}
+
+#[test]
+fn cached_upsert_serializes_once_and_preserves_json() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBlock(AtomicUsize);
+    impl Block for CountingBlock {
+        fn ptr(&self) -> BlockPtr {
+            BlockPtr::from((vec![1u8; 32], 1i32))
+        }
+
+        fn parent_ptr(&self) -> Option<BlockPtr> {
+            Some(BlockPtr::from((vec![0u8; 32], 0i32)))
+        }
+
+        fn timestamp(&self) -> graph::blockchain::BlockTime {
+            unreachable!()
+        }
+
+        fn data(&self) -> Result<json::Value, json::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json::json!({"block":{"transactions":[]},"transaction_receipts":[]}))
+        }
+    }
+
+    let expected = CountingBlock(AtomicUsize::new(0)).data().unwrap();
+    let block = CountingBlock(AtomicUsize::new(0));
+    let upsert = BlockUpsert::new(&block);
+    let cached = upsert.for_cache().unwrap().data;
+    let stored = upsert.data;
+    assert_eq!(block.0.into_inner(), 1);
+    assert_eq!(cached.as_ref(), Some(&stored));
+    assert_eq!(
+        json::to_vec(&stored).unwrap(),
+        json::to_vec(&expected).unwrap()
+    );
+}
+
 #[async_trait]
 impl ChainStoreTrait for ChainStore {
     async fn genesis_block_ptr(&self) -> Result<BlockPtr, Error> {
@@ -2847,16 +2910,16 @@ impl ChainStoreTrait for ChainStore {
     }
 
     async fn upsert_block(&self, block: Arc<dyn Block>) -> Result<(), Error> {
-        // We should always have the parent block available to us at this point.
-        if let Some(parent_hash) = block.parent_hash() {
-            let json_block = JsonBlock::new(block.ptr(), parent_hash, block.data().ok());
-            self.recent_blocks_cache.insert_json_block(json_block);
+        let upsert = BlockUpsert::new(block.as_ref());
+        if let Some(cached) = upsert.for_cache() {
+            self.recent_blocks_cache
+                .insert_block(cached.into_cache_block());
         }
 
         let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
             self.storage
-                .upsert_block(conn, &self.chain, block.as_ref(), true)
+                .upsert_block(conn, &self.chain, upsert, true)
                 .await
         })
         .await
@@ -2867,7 +2930,7 @@ impl ChainStoreTrait for ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         for block in blocks {
             self.storage
-                .upsert_block(&mut conn, &self.chain, *block, false)
+                .upsert_block(&mut conn, &self.chain, BlockUpsert::new(*block), false)
                 .await?;
         }
         Ok(())
